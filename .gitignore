@@ -1,0 +1,16 @@
+# Python-Umgebung und Caches
+.venv/
+.cache/
+__pycache__/
+
+# KI-Modell (wird beim ersten Start automatisch heruntergeladen)
+models/*.pt
+*.pt
+
+# Große Videos (GitHub erlaubt max. 100 MB pro Datei)
+*.mp4
+*.mov
+*.avi
+*.mkv
+# Kleines Beispielergebnis trotzdem behalten
+!test_ergebnis.mp4
