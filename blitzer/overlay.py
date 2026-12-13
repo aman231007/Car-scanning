@@ -9,17 +9,19 @@ import numpy as np
 COLORS = [(255, 190, 40), (70, 235, 100), (190, 65, 255), (40, 195, 255), (255, 100, 160), (220, 240, 45)]
 
 
-def render(frame, result, y_offset, speeds=None):
+def render(frame, result, offset=(0, 0), speeds=None):
+    """Draw detections; offset = (x, y) of the detection crop in the frame."""
     out = frame.copy()
     if result is None:
         return out
+    x_offset, y_offset = offset
     boxes = result.boxes
     polygons = result.masks.xy if result.masks is not None else []
     for i, box in enumerate(boxes):
         identity = int(box.id.item()) if box.id is not None else i + 1
         color = COLORS[(identity - 1) % len(COLORS)]
         if i < len(polygons):
-            poly = np.rint(polygons[i] + [0, y_offset]).astype(np.int32)
+            poly = np.rint(polygons[i] + [x_offset, y_offset]).astype(np.int32)
             if len(poly) < 3:
                 continue
             mask = np.zeros(frame.shape[:2], np.uint8)
@@ -27,14 +29,16 @@ def render(frame, result, y_offset, speeds=None):
             selected = mask > 0
             out[selected] = (out[selected] * 0.58 + np.array(color) * 0.42).astype(np.uint8)
             cv2.polylines(out, [poly], True, color, 2, cv2.LINE_AA)
-        x1, y1 = np.rint(box.xyxy[0, :2].cpu().numpy()).astype(int)
+        x1, y1, x2, y2 = np.rint(box.xyxy[0].cpu().numpy() + [x_offset, y_offset] * 2).astype(int)
+        if not len(polygons):
+            cv2.rectangle(out, (x1, y1), (x2, y2), color, 2, cv2.LINE_AA)
         label = f'{result.names[int(box.cls.item())]} {box.conf.item():.0%}'
         if box.id is not None:
             label = f'#{identity} ' + label
-        cv2.putText(out, label, (max(0, x1), max(18, y1 + y_offset - 8)),
+        cv2.putText(out, label, (max(0, x1), max(18, y1 - 8)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 1, cv2.LINE_AA)
         if box.id is not None and speeds and speeds.get(identity):
-            speed_tag(out, f'{speeds[identity]:.0f} km/h', x1, y1 + y_offset - 30, color)
+            speed_tag(out, f'{speeds[identity]:.0f} km/h', x1, y1 - 30, color)
     return out
 
 
@@ -49,6 +53,24 @@ def speed_tag(out, text, x, bottom, color):
     cv2.rectangle(out, (x, top), (x + w + 2 * pad, top + h + base + 2 * pad), (20, 20, 20), -1)
     cv2.rectangle(out, (x, top), (x + w + 2 * pad, top + h + base + 2 * pad), color, max(2, thick // 2))
     cv2.putText(out, text, (x + pad, top + pad + h), font, size, (255, 255, 255), thick, cv2.LINE_AA)
+
+
+def draw_zone(out, zone):
+    """Thin outline of the detection zone (only drawn when it is not the full frame)."""
+    x1, y1, x2, y2 = zone
+    if (x1, y1, x2, y2) != (0, 0, out.shape[1], out.shape[0]):
+        cv2.rectangle(out, (x1, y1), (x2 - 1, y2 - 1), (200, 200, 200), 1, cv2.LINE_AA)
+    return out
+
+
+def draw_live_status(out, fps, latency_ms, dropped, source_fps):
+    """Processing rate and delay; green at >= 20 FPS, otherwise orange/red."""
+    color = (90, 220, 90) if fps >= 20 else (40, 170, 255) if fps >= 10 else (60, 60, 255)
+    lines = [f'LIVE  {fps:4.1f} FPS  (Quelle {source_fps:.0f})', f'Verzoegerung {latency_ms:4.0f} ms  verworfen {dropped:3.0f} %']
+    cv2.rectangle(out, (12, 12), (min(out.shape[1] - 12, 460), 92), (23, 23, 23), -1)
+    for row, text in enumerate(lines):
+        cv2.putText(out, text, (24, 44 + row * 32), cv2.FONT_HERSHEY_SIMPLEX, 0.62, color if row == 0 else (240, 240, 240), 2, cv2.LINE_AA)
+    return out
 
 
 def draw_title(out, text='Vehicle segmentation'):

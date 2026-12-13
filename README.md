@@ -1,6 +1,6 @@
 # Car-scanning
 
-Erkennt und verfolgt Fahrzeuge (Auto, Bus, LKW) in Videos mit YOLO11-seg und ByteTrack. Jedes Fahrzeug bekommt eine Maske und eine feste ID (`#7 car 91%`). Ziel des Projekts ist ein Hobby-Blitzer, der die Geschwindigkeit pro Auto misst. Das ist ein Lernprojekt, kein geeichtes Messgerät.
+Erkennt und verfolgt Fahrzeuge (Auto, Bus, LKW) in Videos oder live von einer Kamera mit YOLO11 und ByteTrack. Jedes Fahrzeug bekommt eine Maske und eine feste ID (`#7 car 91%`). Ziel des Projekts ist ein Hobby-Blitzer, der die Geschwindigkeit pro Auto misst. Das ist ein Lernprojekt, kein geeichtes Messgerät.
 
 ## Installation (Windows)
 
@@ -36,17 +36,23 @@ python main.py --source verkehr.mp4 --output test.mp4 --headless --max-frames 60
 
 | Option | Standard | Bedeutung |
 | --- | --- | --- |
-| `--source` | (Pflicht) | Eingabevideo |
+| `--source` | (Pflicht) | Videodatei, Kameranummer (`0`, `1`, ...) oder Stream-URL (`rtsp://...`) |
+| `--live` | aus | Echtzeitmodus (bei Kamera und URL automatisch), siehe unten |
+| `--loop` | aus | Live mit Datei: am Ende von vorn |
+| `--cam-size` | Kamera-Standard | gewünschte Kameraauflösung, z. B. `1920x1080` |
+| `--cam-fps` | Kamera-Standard | gewünschte Kamera-Bildrate |
 | `--output` | keins | MP4 speichern, überschreibt nie eine vorhandene Datei |
 | `--headless` | aus | kein Fenster |
 | `--width` | 1080 | Verarbeitungsbreite in Pixeln, 0 = Originalgröße |
 | `--road-top` | 0 | oberen Bildanteil (0 bis 1) von der Erkennung ausnehmen |
-| `--model` | `models/yolo11m-seg.pt` | YOLO-Gewichte |
-| `--device` | cpu | `cpu`, `mps` oder CUDA-Index wie `0` |
-| `--imgsz` | 960 | Bildgröße für YOLO |
+| `--zone` | ganzes Bild | Messzone als Bildanteile `X1 Y1 X2 Y2`, z. B. `0 0.4 1 1`; nur dieser Ausschnitt geht an YOLO |
+| `--model` | Datei: `yolo11m-seg.pt`, live: `yolo11n.pt` | YOLO-Gewichte (aus `models/`, sonst automatischer Download) |
+| `--device` | auto | `auto` (NVIDIA, dann Apple, dann CPU), `cpu`, `mps` oder CUDA-Index wie `0` |
+| `--half` | aus | FP16 auf der GPU, schneller auf NVIDIA |
+| `--imgsz` | Datei: 960, live: 640 | Bildgröße für YOLO |
 | `--max-frames` | 0 | nur so viele Frames, 0 = ganzes Video |
 | `--decoder` | auto | `ffmpeg` erzwingt FFmpeg statt OpenCV |
-| `--clean` | aus | Titelbox ausblenden |
+| `--clean` | aus | Titelbox, Live-Statusbox und Zonenrahmen ausblenden |
 | `--calib` | keins | Kalibrierung (JSON von `calibrate.py`), schaltet km/h ein |
 | `--stabilize` | aus | Verwacklung herausrechnen (Handyvideo ohne Stativ) |
 | `--speed-window` | 1.0 | Sekunden Verlauf pro Geschwindigkeitswert |
@@ -57,13 +63,49 @@ python main.py --source verkehr.mp4 --output test.mp4 --headless --max-frames 60
 | Datei | Inhalt |
 | --- | --- |
 | `main.py` | Einstiegspunkt: Kommandozeile, Verarbeitungsschleife, Vorschau mit Cache |
-| `blitzer/video.py` | `VideoReader`: OpenCV, bei fehlendem Codec FFmpeg |
+| `blitzer/video.py` | `VideoReader`: OpenCV, bei fehlendem Codec FFmpeg; `FrameWriter`: MP4 über FFmpeg |
+| `blitzer/camera.py` | `LiveSource`: Kamera/Stream/Datei in eigenem Thread, immer nur das neueste Bild |
 | `blitzer/overlay.py` | `render()` und `draw_title()`: Masken, Umrisse, Labels |
 | `calibrate.py` | erstellt eine Kalibrierung: Rechteck anklicken oder Kameramodell |
 | `blitzer/calibration.py` | Homographie Pixel → Meter auf der Fahrbahn |
 | `blitzer/speed.py` | Geschwindigkeit pro Track aus 1 s Verlauf (Gerade durch Weg über Zeit) |
 | `blitzer/stabilize.py` | Verwacklung ausgleichen (ORB-Merkmale, Fahrzeuge ausgeblendet) |
 | `blitzer/violations.py` | Limit, Blitzerfoto, CSV (Phase 5, noch leer) |
+
+## Live-Betrieb
+
+Mit Kamera statt Datei läuft alles in Echtzeit: Ein eigener Thread liest die Kamera und hält nur das neueste Bild bereit. Ist die Erkennung langsamer als die Kamera, werden Bilder verworfen, statt dass sich Verzögerung aufstaut. Jedes Bild bekommt seinen Zeitstempel direkt beim Einlesen, deshalb stimmen die km/h auch bei schwankender Bildrate. Live nutzt standardmäßig das schnelle Detektionsmodell `yolo11n.pt` (ohne Masken) mit `--imgsz 640`.
+
+```powershell
+# USB-/Webcam (0 = erste Kamera)
+python main.py --source 0 --calib calib/strasse.json
+# IP-Kamera, dazu mitschneiden
+python main.py --source rtsp://user:pass@192.168.1.50:554/stream1 --calib calib/strasse.json --output live.mp4
+# Live-Modus mit einer Datei testen (in Echtzeit abgespielt, Bilder werden wie live verworfen)
+python main.py --source IMG_7862.mov --live --calib calib/IMG_7862.json
+```
+
+Oben links stehen die verarbeiteten Bilder pro Sekunde (grün ab 20), die Verzögerung und der Anteil verworfener Bilder. Ziel sind mindestens 20, besser 30 FPS: Je weniger Bilder, desto ungenauer die km/h bei schnellen Autos.
+
+Schneller machen, der Reihe nach:
+
+1. GPU: `--device auto` nimmt sie automatisch. Mit NVIDIA zusätzlich `--half`. Dafür muss PyTorch mit CUDA installiert sein (`pip install torch --index-url https://download.pytorch.org/whl/cu124`), sonst läuft alles auf der CPU.
+2. Messzone: `--zone 0 0.35 1 1` gibt nur den unteren Teil an YOLO, der Himmel kostet dann keine Rechenzeit.
+3. Kleinere Bildgröße: `--imgsz 480` (weiter entfernte Autos werden schlechter erkannt).
+4. Ohne GPU: Modell nach OpenVINO exportieren (Intel-CPUs) und das Exportverzeichnis als Modell angeben:
+
+   ```powershell
+   yolo export model=models/yolo11n.pt format=openvino imgsz=640
+   python main.py --source 0 --model models/yolo11n_openvino_model --calib calib/strasse.json
+   ```
+
+   Für NVIDIA ist `format=engine` (TensorRT) das Gegenstück, auf dem Mac `format=coreml`.
+
+Gemessen auf einem Cloud-Rechner mit 4 CPU-Kernen ohne GPU (Testvideos als Live-Quelle, `--width 1080`): 14 FPS mit ganzem Bild, 22 FPS mit `--zone 0 0.4 1 1`, mit `--stabilize` nur 6 bis 8 FPS. Die km/h stimmen trotzdem, weil jedes Bild seinen echten Zeitstempel hat: live 32,0 km/h (Tacho 33) und 50,6 km/h (Tacho 50). Eine NVIDIA-GPU schafft 30 FPS ohne Mühe.
+
+Für die km/h nimmt der Blitzer die ungefilterte YOLO-Box, nicht die Box aus dem Kalman-Filter von ByteTrack. Der Filter rechnet mit festen Zeitschritten und hinkt bei verworfenen Bildern hinter schnellen Autos her (live kamen so 75 statt 50 km/h heraus).
+
+Die Kalibrierung muss zur Kamera passen: dieselbe Position und dasselbe Seitenverhältnis wie beim Kalibrieren (bei einem anderen Seitenverhältnis gibt es eine Warnung). Ein Standbild für `calibrate.py` bekommt man, indem man mit `--output` kurz mitschneidet. Für den Live-Betrieb die Kamera fest montieren (erhöht, Stativ oder Halterung), 30 fps oder mehr, kurze Belichtungszeit. Ein iPhone geht als Kamera über eine Webcam-App (z. B. Camo oder Iriun), dann erscheint es als Kameranummer.
 
 ## Testvideo für die Genauigkeit
 
@@ -102,8 +144,10 @@ Zwei iPhone-Videos (4K, 30 fps, aus der Hand), ein VW Passat fährt frontal auf 
 
 | Video | Tacho am Ende | gemessen (letzte Sekunde, ~6 m vor der Kamera) | Abweichung |
 | --- | --- | --- | --- |
-| IMG_7861 (12 s) | 33 km/h | 32,2 km/h | −2 % |
-| IMG_7862 (13 s) | 50 km/h | 50,1 km/h | 0 % |
+| IMG_7861 (12 s) | 33 km/h | 31,9 km/h | −3 % |
+| IMG_7862 (13 s) | 50 km/h | 50,7 km/h | +1 % |
+
+(Seit Phase 1 mit ungefilterten Boxen, vorher 32,2 und 50,1 km/h.)
 
 Aufruf: `python main.py --source IMG_7861.mov --calib calib/IMG_7861.json --stabilize --output blitzer_33.mp4`.
 
