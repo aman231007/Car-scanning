@@ -7,7 +7,8 @@
 - Time comes from frame number / fps for files (never processing time).
 - Points farther than `max_distance` metres are ignored: there one pixel is
   metres of road, so parked cars far away would get absurd speeds.
-- Nothing is reported before `min_samples` points; below `standing` km/h a
+- Nothing is reported before `min_samples` points, or (at low live frame
+  rates) before 4 points spanning half the window; below `standing` km/h a
   vehicle counts as standing (0 km/h).
 """
 from collections import deque
@@ -35,7 +36,8 @@ class SpeedEstimator:
         points.append((t, float(world_xy[0]), float(world_xy[1])))
         while points and t - points[0][0] > self.window:
             points.popleft()
-        if len(points) < self.min_samples:
+        span = points[-1][0] - points[0][0]
+        if len(points) < self.min_samples and (len(points) < 4 or span < self.window / 2):
             return None
         data = np.array(points)
         times = data[:, 0] - data[0, 0]

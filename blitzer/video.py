@@ -54,3 +54,41 @@ class VideoReader:
             self.cap.release()
         if self.frames is not None:
             self.frames.close()
+
+
+class FrameWriter:
+    """H.264 MP4 through an FFmpeg pipe; starts with the first frame's size."""
+
+    def __init__(self, path, fps, preset='fast'):
+        self.path = path
+        self.fps = fps
+        self.preset = preset
+        self.process = None
+        self.frames = 0
+
+    def write(self, frame, repeat=1):
+        import subprocess
+        import imageio_ffmpeg
+        if self.process is None:
+            height, width = frame.shape[:2]
+            self.process = subprocess.Popen(
+                [imageio_ffmpeg.get_ffmpeg_exe(), '-v', 'error', '-f', 'rawvideo', '-pix_fmt', 'bgr24',
+                 '-s', f'{width}x{height}', '-r', str(self.fps), '-i', 'pipe:0', '-an', '-c:v', 'libx264',
+                 '-preset', self.preset, '-crf', '18', '-pix_fmt', 'yuv420p', '-movflags', '+faststart',
+                 str(self.path)], stdin=subprocess.PIPE)
+        data = frame.tobytes()
+        for _ in range(repeat):
+            self.process.stdin.write(data)
+        self.frames += repeat
+
+    def close(self):
+        if self.process is None:
+            return
+        self.process.stdin.close()
+        if self.process.wait() != 0:
+            raise RuntimeError('Video encoding failed')
+
+    def kill(self):
+        if self.process is not None and self.process.poll() is None:
+            self.process.kill()
+            self.process.wait()
