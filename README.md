@@ -95,18 +95,18 @@ Für spätere Messungen braucht es ein Video mit bekannter Geschwindigkeit: Kame
 
 ## Ergebnis der Testvideos (13.12.2026)
 
-Zwei iPhone-Videos (4K, 30 fps, aus der Hand), ein VW Passat fährt frontal auf die Kamera zu und erreicht erst am Ende die Zielgeschwindigkeit. Nichts auf der Straße war ausgemessen, deshalb `calib/IMG_7861.json` und `calib/IMG_7862.json` aus dem Kameramodell:
+Zwei iPhone-Videos (4K, 30 fps, aus der Hand), ein VW Passat fährt frontal auf die Kamera zu und erreicht erst am Ende die Zielgeschwindigkeit. Auf dem Tacho standen am Ende 33 und 50 km/h. Nichts auf der Straße war ausgemessen, deshalb `calib/IMG_7861.json` und `calib/IMG_7862.json` aus dem Kameramodell:
 
 - Horizont und Kamerahöhe (1,6 m) aus dem Auto selbst geschätzt: Unterkante und Höhe der Box wachsen beim Näherkommen im festen Verhältnis Kamerahöhe / Autohöhe (Passat 1,48 m).
-- Brennweite 1540 px bei 1920 Breite (rund 64° Bildwinkel). Das ist die eine unsichere Größe, alle km/h skalieren direkt mit ihr. Sie wurde so gewählt, dass die 30-km/h-Fahrt stimmt; die 50-km/h-Fahrt ist damit der unabhängige Test.
+- Brennweite 1670 px bei 1920 Breite (rund 60° Bildwinkel), so gewählt, dass beide Fahrten zusammen am besten zum Tacho passen. Alle km/h skalieren direkt mit dieser einen Zahl.
 
 | Video | Tacho am Ende | gemessen (letzte Sekunde, ~6 m vor der Kamera) | Abweichung |
 | --- | --- | --- | --- |
-| IMG_7861 (12 s) | 30 km/h | 29,8 km/h | −0,7 % (an diesem Video eingestellt) |
-| IMG_7862 (13 s) | 50 km/h | 46,4 km/h | −7 % |
+| IMG_7861 (12 s) | 33 km/h | 32,2 km/h | −2 % |
+| IMG_7862 (13 s) | 50 km/h | 50,1 km/h | 0 % |
 
-Aufruf: `python main.py --source IMG_7861.mov --calib calib/IMG_7861.json --stabilize --output blitzer_30.mp4`.
+Aufruf: `python main.py --source IMG_7861.mov --calib calib/IMG_7861.json --stabilize --output blitzer_33.mp4`.
 
-Das Verhältnis der beiden Messungen (46,4 / 29,8 = 1,56 statt 1,67) hängt nicht von der Kalibrierung ab. Ein Teil davon kann der Tacho sein: Tachos zeigen in Deutschland meist ein paar km/h zu viel an, nie zu wenig. Möglich ist auch, dass das Auto vor der Kamera nicht mehr ganz 50 fuhr.
+Was die Messung unabhängig von der Kalibrierung zeigt: Das Verhältnis der beiden Geschwindigkeiten (50,1 / 32,2 = 1,56) passt zum Tacho (50 / 33 = 1,52). Die absolute Größe hängt an der Brennweite. Die Breite des Autos (1,83 m) hilft dabei nicht, sie legt nur den Maßstab quer zur Straße fest. Für die Tiefe braucht es eine Länge entlang der Straße.
 
-Was noch fehlt für eine echte Prüfung: eine ausgemessene Strecke auf der Fahrbahn (dann `--rect` statt `--camera`) und mehrere Fahrten, möglichst mit Tempomat und vom Stativ.
+Tachos zeigen in Deutschland meist etwas zu viel an. Die echten Geschwindigkeiten lagen deshalb wahrscheinlich ein paar Prozent darunter, und die Kalibrierung misst entsprechend etwas zu hoch. Eine ausgemessene Strecke entlang der Fahrbahn (dann `--rect` statt `--camera`) oder eine GPS-Geschwindigkeit würde das klären.
