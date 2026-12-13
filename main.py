@@ -1,4 +1,7 @@
-"""Segment and track vehicles in a video with pretrained YOLO weights."""
+"""Entry point: segment and track vehicles in a video with pretrained YOLO weights.
+
+The building blocks live in the blitzer/ package; this file holds the CLI and playback.
+"""
 from pathlib import Path
 import argparse
 import hashlib
@@ -12,87 +15,8 @@ ROOT = Path(__file__).resolve().parent
 os.environ.setdefault('YOLO_CONFIG_DIR', str(ROOT / '.cache' / 'ultralytics'))
 import cv2
 import numpy as np
-COLORS = [(255, 190, 40), (70, 235, 100), (190, 65, 255), (40, 195, 255), (255, 100, 160), (220, 240, 45)]
-
-class VideoReader:
-    """Validate the first frame and fall back when OpenCV lacks a codec."""
-
-    def __init__(self, source, decoder='auto'):
-        self.cap = None
-        self.frames = None
-        self.first = None
-        if decoder != 'ffmpeg':
-            self.cap = cv2.VideoCapture(source)
-            ok, frame = self.cap.read()
-            self.fps = self.cap.get(cv2.CAP_PROP_FPS)
-            if ok and self.fps > 0 and np.isfinite(self.fps):
-                self.first = frame
-                return
-            self.cap.release()
-            self.cap = None
-            print('OpenCV could not decode the video; trying FFmpeg.', flush=True)
-        try:
-            import imageio_ffmpeg
-            self.frames = imageio_ffmpeg.read_frames(source, pix_fmt='bgr24')
-            metadata = next(self.frames)
-            self.fps = metadata['fps']
-            self.size = metadata['size']
-            self.first = self._next_frame()
-            if self.first is None or not self.fps or (not np.isfinite(self.fps)):
-                raise RuntimeError('No readable frames or valid frame rate')
-        except Exception as exc:
-            self.release()
-            raise RuntimeError(f'Cannot decode video: {exc}. Run with .venv/bin/python and install requirements.txt. Check that your terminal can read the source file.') from exc
-
-    def _next_frame(self):
-        data = next(self.frames, None)
-        if data is None:
-            return None
-        width, height = self.size
-        return np.frombuffer(data, np.uint8).reshape(height, width, 3).copy()
-
-    def read(self):
-        if self.first is not None:
-            frame, self.first = (self.first, None)
-            return (True, frame)
-        if self.cap is not None:
-            return self.cap.read()
-        frame = self._next_frame()
-        return (frame is not None, frame)
-
-    def release(self):
-        if self.cap is not None:
-            self.cap.release()
-        if self.frames is not None:
-            self.frames.close()
-
-
-def render(frame, result, y_offset):
-    out = frame.copy()
-    if result is None:
-        return out
-    boxes = result.boxes
-    polygons = result.masks.xy if result.masks is not None else []
-    for i, box in enumerate(boxes):
-        identity = int(box.id.item()) if box.id is not None else i + 1
-        color = COLORS[(identity - 1) % len(COLORS)]
-        if i < len(polygons):
-            poly = np.rint(polygons[i] + [0, y_offset]).astype(np.int32)
-            if len(poly) < 3:
-                continue
-            mask = np.zeros(frame.shape[:2], np.uint8)
-            cv2.fillPoly(mask, [poly], 255)
-            selected = mask > 0
-            out[selected] = (out[selected] * 0.58 + np.array(color) * 0.42).astype(np.uint8)
-            cv2.polylines(out, [poly], True, color, 2, cv2.LINE_AA)
-        x1, y1 = np.rint(box.xyxy[0, :2].cpu().numpy()).astype(int)
-        label = f'{result.names[int(box.cls.item())]} {box.conf.item():.0%}'
-        if box.id is not None:
-            label = f'#{identity} ' + label
-        cv2.putText(out, label, (max(0, x1), max(18, y1 + y_offset - 8)),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 1, cv2.LINE_AA)
-    return out
-
+from blitzer.overlay import draw_title, render
+from blitzer.video import VideoReader
 
 WINDOW = 'Car segmentation - Q / Esc to quit'
 
@@ -105,11 +29,16 @@ def exit_requested(delay=15):
     except cv2.error:
         return True
 
+def source_fingerprint():
+    """All code that shapes the rendered preview, so edits invalidate the cache."""
+    files = [Path(__file__).resolve(), *sorted((ROOT / 'blitzer').glob('*.py'))]
+    return {path.name: path.read_text(encoding='utf-8') for path in files}
+
 def prepared_preview(args):
     """Render in a cancellable process; keep all GUI calls on the main thread."""
     source = Path(args.source).resolve()
     model = Path(args.model)
-    signature = dict(source=str(source), size=source.stat().st_size, mtime=source.stat().st_mtime_ns, width=args.width, road_top=args.road_top, model=str(model.resolve()), model_mtime=model.stat().st_mtime_ns if model.exists() else None, device=args.device, imgsz=args.imgsz, clean=args.clean, max_frames=args.max_frames, decoder=args.decoder, code=Path(__file__).read_text())
+    signature = dict(source=str(source), size=source.stat().st_size, mtime=source.stat().st_mtime_ns, width=args.width, road_top=args.road_top, model=str(model.resolve()), model_mtime=model.stat().st_mtime_ns if model.exists() else None, device=args.device, imgsz=args.imgsz, clean=args.clean, max_frames=args.max_frames, decoder=args.decoder, code=source_fingerprint())
     digest = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()[:20]
     cache = ROOT / '.cache' / 'previews'
     cache.mkdir(parents=True, exist_ok=True)
@@ -220,8 +149,7 @@ def main():
                 result = model.track(frame[y:], persist=True, tracker='bytetrack.yaml', **options)[0]
                 out = render(frame, result, y)
                 if not args.clean:
-                    cv2.rectangle(out, (12, 12), (min(out.shape[1] - 12, 460), 65), (23, 23, 23), -1)
-                    cv2.putText(out, 'Vehicle segmentation', (24, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (240, 240, 240), 2, cv2.LINE_AA)
+                    draw_title(out)
                 if args.output:
                     import imageio_ffmpeg
                     if encoder is None:
