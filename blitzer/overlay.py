@@ -1,6 +1,7 @@
 """Drawing on frames: segmentation masks, outlines, labels and the title box.
 
-Phase 4 extends render() with a km/h label per track and speed-dependent colors.
+With speeds (track id -> km/h) the label shows the measured speed; speed-dependent
+colors follow in Phase 4.
 """
 import cv2
 import numpy as np
@@ -8,7 +9,7 @@ import numpy as np
 COLORS = [(255, 190, 40), (70, 235, 100), (190, 65, 255), (40, 195, 255), (255, 100, 160), (220, 240, 45)]
 
 
-def render(frame, result, y_offset):
+def render(frame, result, y_offset, speeds=None):
     out = frame.copy()
     if result is None:
         return out
@@ -30,6 +31,8 @@ def render(frame, result, y_offset):
         label = f'{result.names[int(box.cls.item())]} {box.conf.item():.0%}'
         if box.id is not None:
             label = f'#{identity} ' + label
+            if speeds and speeds.get(identity) is not None:
+                label += f'  {speeds[identity]:.0f} km/h'
         cv2.putText(out, label, (max(0, x1), max(18, y1 + y_offset - 8)),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 1, cv2.LINE_AA)
     return out

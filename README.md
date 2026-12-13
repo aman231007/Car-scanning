@@ -47,6 +47,10 @@ python main.py --source verkehr.mp4 --output test.mp4 --headless --max-frames 60
 | `--max-frames` | 0 | nur so viele Frames, 0 = ganzes Video |
 | `--decoder` | auto | `ffmpeg` erzwingt FFmpeg statt OpenCV |
 | `--clean` | aus | Titelbox ausblenden |
+| `--calib` | keins | Kalibrierung (JSON von `calibrate.py`), schaltet km/h ein |
+| `--stabilize` | aus | Verwacklung herausrechnen (Handyvideo ohne Stativ) |
+| `--speed-window` | 1.0 | Sekunden Verlauf pro Geschwindigkeitswert |
+| `--max-distance` | 30 | nur bis zu so vielen Metern vor der Kamera messen |
 
 ## Aufbau
 
@@ -55,10 +59,54 @@ python main.py --source verkehr.mp4 --output test.mp4 --headless --max-frames 60
 | `main.py` | Einstiegspunkt: Kommandozeile, Verarbeitungsschleife, Vorschau mit Cache |
 | `blitzer/video.py` | `VideoReader`: OpenCV, bei fehlendem Codec FFmpeg |
 | `blitzer/overlay.py` | `render()` und `draw_title()`: Masken, Umrisse, Labels |
-| `blitzer/calibration.py` | Pixel in Meter (Phase 2, noch leer) |
-| `blitzer/speed.py` | Geschwindigkeit pro Track (Phase 3, noch leer) |
+| `calibrate.py` | erstellt eine Kalibrierung: Rechteck anklicken oder Kameramodell |
+| `blitzer/calibration.py` | Homographie Pixel → Meter auf der Fahrbahn |
+| `blitzer/speed.py` | Geschwindigkeit pro Track aus 1 s Verlauf (Gerade durch Weg über Zeit) |
+| `blitzer/stabilize.py` | Verwacklung ausgleichen (ORB-Merkmale, Fahrzeuge ausgeblendet) |
 | `blitzer/violations.py` | Limit, Blitzerfoto, CSV (Phase 5, noch leer) |
 
 ## Testvideo für die Genauigkeit
 
 Für spätere Messungen braucht es ein Video mit bekannter Geschwindigkeit: Kamera fest auf ein Stativ, erhöht, 30 fps oder mehr. Ein Auto fährt mit Tempomat einmal 30 und einmal 50 km/h vorbei, am besten mehrmals. Notiere zu jeder Fahrt die Tacho-Geschwindigkeit und miss eine Strecke auf der Fahrbahn mit dem Maßband (zum Beispiel eine Leitlinie), das wird die Kalibrierung.
+
+## Geschwindigkeit messen
+
+1. Kalibrierung einmal pro Kameraposition erstellen. Am genauesten mit einem ausgemessenen Rechteck auf der Fahrbahn (zum Beispiel Fahrbahnbreite × Länge zwischen zwei Leitlinien):
+
+   ```powershell
+   python calibrate.py --source verkehr.mp4 --out calib/strasse.json --rect 3.0 6.0
+   ```
+
+   Ecken in dieser Reihenfolge anklicken: nah links, nah rechts, fern rechts, fern links. Enter speichert.
+
+   Ohne Messung geht es mit dem Kameramodell (Brennweite und Horizont in Pixeln bei `--width 1920`, Kamerahöhe in Metern):
+
+   ```powershell
+   python calibrate.py --source verkehr.mp4 --out calib/x.json --camera --focal 1540 --height 1.6 --horizon 463
+   ```
+
+2. Messen:
+
+   ```powershell
+   python main.py --source verkehr.mp4 --calib calib/strasse.json --output blitzer.mp4
+   ```
+
+   Am Ende steht pro Fahrzeug die letzte gemessene Geschwindigkeit in der Konsole, im Video steht sie am Label. Bei Handyvideos ohne Stativ `--stabilize` dazunehmen.
+
+## Ergebnis der Testvideos (13.12.2026)
+
+Zwei iPhone-Videos (4K, 30 fps, aus der Hand), ein VW Passat fährt frontal auf die Kamera zu und erreicht erst am Ende die Zielgeschwindigkeit. Nichts auf der Straße war ausgemessen, deshalb `calib/IMG_7861.json` und `calib/IMG_7862.json` aus dem Kameramodell:
+
+- Horizont und Kamerahöhe (1,6 m) aus dem Auto selbst geschätzt: Unterkante und Höhe der Box wachsen beim Näherkommen im festen Verhältnis Kamerahöhe / Autohöhe (Passat 1,48 m).
+- Brennweite 1540 px bei 1920 Breite (rund 64° Bildwinkel). Das ist die eine unsichere Größe, alle km/h skalieren direkt mit ihr. Sie wurde so gewählt, dass die 30-km/h-Fahrt stimmt; die 50-km/h-Fahrt ist damit der unabhängige Test.
+
+| Video | Tacho am Ende | gemessen (letzte Sekunde, ~6 m vor der Kamera) | Abweichung |
+| --- | --- | --- | --- |
+| IMG_7861 (12 s) | 30 km/h | 29,8 km/h | −0,7 % (an diesem Video eingestellt) |
+| IMG_7862 (13 s) | 50 km/h | 46,4 km/h | −7 % |
+
+Aufruf: `python main.py --source IMG_7861.mov --calib calib/IMG_7861.json --stabilize --output blitzer_30.mp4`.
+
+Das Verhältnis der beiden Messungen (46,4 / 29,8 = 1,56 statt 1,67) hängt nicht von der Kalibrierung ab. Ein Teil davon kann der Tacho sein: Tachos zeigen in Deutschland meist ein paar km/h zu viel an, nie zu wenig. Möglich ist auch, dass das Auto vor der Kamera nicht mehr ganz 50 fuhr.
+
+Was noch fehlt für eine echte Prüfung: eine ausgemessene Strecke auf der Fahrbahn (dann `--rect` statt `--camera`) und mehrere Fahrten, möglichst mit Tempomat und vom Stativ.
