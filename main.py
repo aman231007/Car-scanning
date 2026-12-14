@@ -338,7 +338,8 @@ class Detector:
         segment = self.model.task == 'segment'
         self.options = dict(classes=[2, 5, 7], conf=0.35, iou=0.65, imgsz=args.imgsz, device=self.device, verbose=False)
         if self.backend == 'openvino':
-            self.options['device'] = 'cpu'
+            # OpenVINO runs on the CPU unless BLITZER_OV_DEVICE names another device, e.g. intel:gpu for Intel Iris Xe / Arc.
+            self.options['device'] = os.environ.get('BLITZER_OV_DEVICE', 'cpu')
         if args.half and self.device != 'cpu':
             self.options['half'] = True
         if segment:
