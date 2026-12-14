@@ -18,8 +18,9 @@ import cv2
 import numpy as np
 from blitzer.calibration import Calibration
 from blitzer.camera import LiveSource, is_camera, parse_source
+from blitzer.ground import contact_points
 from blitzer.motion import MotionGate
-from blitzer.overlay import draw_live_status, draw_title, draw_zone, render
+from blitzer.overlay import draw_live_status, draw_points, draw_title, draw_zone, grid_under, render, road_axis
 from blitzer.speed import SpeedEstimator
 from blitzer.stabilize import Stabilizer
 from blitzer.video import FrameWriter, VideoReader
@@ -45,8 +46,15 @@ def source_fingerprint():
 def calib_signature(path):
     return Path(path).read_text(encoding='utf-8') if path else None
 
-def ground_speeds(result, offset, frame, t, calib, stabilizer, estimator):
-    """Feed the bottom centre of every tracked box to the speed estimator."""
+def ground_speeds(result, offset, frame, t, calib, stabilizer, estimator, margin=0.015, duplicate=2.0, debug=None):
+    """Feed the ground point of every fully visible tracked vehicle to the speed estimator.
+
+    Ground point = middle of the two tyre contact points (blitzer/ground.py),
+    each converted to metres first. Two boxes closer than `duplicate` metres
+    in the same frame are one vehicle detected twice (e.g. as car and truck):
+    only the larger box is measured. With a `debug` list, every vehicle's
+    contact points and the reason it was skipped are appended for drawing.
+    """
     boxes = np.zeros((0, 4))
     if result is not None and len(result.boxes):
         measured = getattr(result, 'measured_xyxy', None)
@@ -56,19 +64,66 @@ def ground_speeds(result, offset, frame, t, calib, stabilizer, estimator):
     if result is None or result.boxes.id is None:
         return {}
     ids = result.boxes.id.int().cpu().tolist()
+    polygons = [p + offset for p in result.masks.xy] if getattr(result, 'masks', None) is not None else [None] * len(ids)
     zx1, zy1, zx2, zy2 = zone_edges(offset, result)
-    ground = np.column_stack([(boxes[:, 0] + boxes[:, 2]) / 2, boxes[:, 3]])
-    if shake is not None:
-        ground = Stabilizer.apply(shake, ground)
-    world = calib.to_world(ground)
-    speeds = {}
-    for identity, box, point in zip(ids, boxes, world):
-        # a box cut off by the image or zone border has a wrong bottom centre
-        if box[0] > zx1 + 2 and box[2] < zx2 - 3 and box[3] < zy2 - 3:
-            estimator.update(identity, t, point)
-        speeds[identity] = estimator.current(identity)
+    edge = margin * frame.shape[1]
+    fed = []
+    order = np.argsort(-(boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1]))
+    for i in order:
+        box = boxes[i]
+        contacts = contact_points(box, polygons[i])
+        note = dict(id=ids[i], contacts=contacts, skipped=None) if debug is not None else {}
+        if debug is not None:
+            debug.append(note)
+        # boxes touching the image or zone border are cut off: their ground point is wrong
+        if not (box[0] > zx1 + edge and box[2] < zx2 - edge and box[3] < zy2 - edge):
+            note['skipped'] = 'Bildrand'
+            continue
+        if calib.lens_k and not calib.lens_reliable(contacts):
+            note['skipped'] = 'Objektiv-Rand'
+            continue
+        world = calib.to_world(Stabilizer.apply(shake, contacts) if shake is not None else contacts)
+        point = world.mean(axis=0)
+        if any(np.hypot(*(point - other)) < duplicate for other in fed):
+            note['skipped'] = 'doppelt'
+            continue
+        note['world'] = point
+        fed.append(point)
+        estimator.update(ids[i], t, point, (box[2] - box[0]) / max(box[3] - box[1], 1.0))
+    speeds = {identity: estimator.current(identity) for identity in ids}
     estimator.prune(t)
     return speeds
+
+def road_samples(notes, estimator):
+    """(vehicle, ground point in m) of every measured vehicle; the moving ones trace the driving line."""
+    return [(estimator.canonical(note['id']), note['world']) for note in notes if note.get('world') is not None]
+
+def driving_points(samples, moved):
+    """Ground points of vehicles that moved at some time (parked cars would pull the line sideways)."""
+    return [point for key, point in samples if key in moved]
+
+def add_road_grid(video, folder, calib, road, shakes, fps):
+    """Second pass: lay the road grid under the drawn overlay of every frame."""
+    if road is None:
+        print('No driving line found (no moving vehicle measured over 3 m): video without road grid')
+        return video
+    reader = cv2.VideoCapture(str(video))
+    result = folder / 'grid.mp4'
+    writer = FrameWriter(result, fps)
+    try:
+        with (folder / 'masks.bin').open('rb') as masks:
+            for shake in shakes:
+                ok, frame = reader.read()
+                if not ok:
+                    break
+                size = frame.shape[0] * frame.shape[1]
+                mask = np.unpackbits(np.frombuffer(masks.read((size + 7) // 8), np.uint8))[:size].reshape(frame.shape[:2]).astype(bool)
+                writer.write(grid_under(frame, mask, calib, road, shake))
+        writer.close()
+    finally:
+        reader.release()
+        writer.kill()
+    return result
 
 def moving_tracks(result, offset, frame, t, gate):
     """Track id -> True while the vehicle moves (parked cars stay tracked but hidden)."""
@@ -92,16 +147,16 @@ def print_summary(estimator, start=0.0, moved=None):
     if not entries:
         print('No speeds measured (no moving vehicle lived long enough).')
         return
-    print('Speed per moving vehicle (last = shortly before leaving the image):')
+    print('Speed per moving vehicle (pass = fit over the whole pass, best at constant speed; last = shortly before leaving the image):')
     for identity, entry in sorted(entries.items()):
-        print(f"  #{identity}: last {entry['last']:5.1f} km/h at {entry['last_time'] - start:5.2f} s "
+        print(f"  #{identity}: pass {entry['pass_kmh']:5.1f} km/h, last {entry['last']:5.1f} km/h at {entry['last_time'] - start:5.2f} s "
               f"(max {entry['max']:5.1f} km/h, {entry['distance']:4.1f} m away)")
 
 def prepared_preview(args):
     """Render in a cancellable process; keep all GUI calls on the main thread."""
     source = Path(args.source).resolve()
     model = Path(args.model)
-    signature = dict(source=str(source), size=source.stat().st_size, mtime=source.stat().st_mtime_ns, width=args.width, road_top=args.road_top, model=str(model.resolve()), model_mtime=model.stat().st_mtime_ns if model.exists() else None, device=args.device, imgsz=args.imgsz, clean=args.clean, max_frames=args.max_frames, decoder=args.decoder, calib=calib_signature(args.calib), stabilize=args.stabilize, speed_window=args.speed_window, max_distance=args.max_distance, zone=args.zone, half=args.half, show_standing=args.show_standing, code=source_fingerprint())
+    signature = dict(source=str(source), size=source.stat().st_size, mtime=source.stat().st_mtime_ns, width=args.width, road_top=args.road_top, model=str(model.resolve()), model_mtime=model.stat().st_mtime_ns if model.exists() else None, device=args.device, imgsz=args.imgsz, clean=args.clean, max_frames=args.max_frames, decoder=args.decoder, calib=calib_signature(args.calib), stabilize=args.stabilize, speed_window=args.speed_window, max_distance=args.max_distance, zone=args.zone, half=args.half, show_standing=args.show_standing, show_points=args.show_points, code=source_fingerprint())
     digest = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()[:20]
     cache = ROOT / '.cache' / 'previews'
     cache.mkdir(parents=True, exist_ok=True)
@@ -126,6 +181,8 @@ def prepared_preview(args):
                     command.append('--stabilize')
                 if args.show_standing:
                     command.append('--show-standing')
+                if args.show_points:
+                    command.append('--show-points')
                 with (Path(temporary) / 'worker.log').open('w+') as log:
                     worker = subprocess.Popen(command, stdout=log, stderr=log)
                     try:
@@ -259,6 +316,9 @@ def run_live(args):
     stabilizer = Stabilizer() if args.stabilize else None
     gate = MotionGate()
     moved = set()
+    debug = [] if args.show_points else None
+    trails = {}
+    road_points = []
     writer = FrameWriter(args.output, source.fps, preset='veryfast') if args.output else None
     count = 0
     start = None
@@ -279,10 +339,16 @@ def run_live(args):
                     calib = calib.scaled_to(frame.shape[1])
             zone = zone_rect(frame, args)
             result, offset = detect(frame, zone)
-            speeds = ground_speeds(result, offset, frame, t, calib, stabilizer, estimator) if calib is not None else {}
+            speeds = ground_speeds(result, offset, frame, t, calib, stabilizer, estimator, debug=debug) if calib is not None else {}
             moving = moving_tracks(result, offset, frame, t, gate)
-            moved.update(k for k, v in moving.items() if v)
+            moved.update(estimator.canonical(k) for k, v in moving.items() if v)
             out = render(frame, result, offset, visible_speeds(speeds, moving), None if args.show_standing else moving)
+            if debug is not None and calib is not None:
+                draw_points(out, debug, trails, t, estimator, None if args.show_standing else moving, window=args.speed_window)
+                road_points.extend(road_samples(debug, estimator))
+                debug.clear()
+                del road_points[:-3000]
+                grid_under(out, (out != frame).any(2), calib, road_axis(driving_points(road_points, moved)), stabilizer.last if stabilizer else None)
             now = time.monotonic()
             if last is not None:
                 # exponential averages keep the display calm
@@ -332,6 +398,13 @@ def check_aspect(calib, frame):
         if abs(expected - frame.shape[0]) > 4:
             print(f'Warning: calibration was made on another aspect ratio ({frame.shape[1]}x{expected:.0f} expected, got {frame.shape[1]}x{frame.shape[0]}). km/h will be wrong.', flush=True)
 
+def frame_time(cap, count, fps, previous):
+    """The file's timestamp of the current frame, falling back to frame number / fps."""
+    stamp = cap.timestamp()
+    if stamp is None or (previous is not None and stamp <= previous) or (count and stamp == 0):
+        return count / fps if previous is None else max(count / fps, previous + 1e-3)
+    return stamp
+
 def run_file(args):
     try:
         cap = VideoReader(args.source, args.decoder)
@@ -345,17 +418,25 @@ def run_file(args):
     stabilizer = Stabilizer() if args.stabilize else None
     gate = MotionGate()
     moved = set()
+    last_t = None
+    debug = [] if args.show_points else None
+    trails = {}
+    road_points = []
     try:
         detect = Detector(args)
         with tempfile.TemporaryDirectory() as tmp:
             silent = Path(tmp) / 'video.mp4'
             if args.output:
                 writer = FrameWriter(silent, fps)
+            masks = (Path(tmp) / 'masks.bin').open('wb') if debug is not None and args.output else None
+            shakes = []
             while True:
                 start = time.monotonic()
                 ok, frame = cap.read()
                 if not ok:
                     break
+                t = frame_time(cap, count, fps, last_t)
+                last_t = t
                 frame = resize(frame, args.width)
                 zone = zone_rect(frame, args)
                 result, offset = detect(frame, zone)
@@ -363,15 +444,23 @@ def run_file(args):
                 if calib is not None:
                     if calib.image_width != frame.shape[1]:
                         calib = calib.scaled_to(frame.shape[1])
-                    speeds = ground_speeds(result, offset, frame, count / fps, calib, stabilizer, estimator)
-                moving = moving_tracks(result, offset, frame, count / fps, gate)
-                moved.update(k for k, v in moving.items() if v)
+                    speeds = ground_speeds(result, offset, frame, t, calib, stabilizer, estimator, debug=debug)
+                moving = moving_tracks(result, offset, frame, t, gate)
+                moved.update(estimator.canonical(k) for k, v in moving.items() if v)
                 out = render(frame, result, offset, visible_speeds(speeds, moving), None if args.show_standing else moving)
+                if debug is not None and calib is not None:
+                    draw_points(out, debug, trails, t, estimator, None if args.show_standing else moving, window=args.speed_window)
+                    road_points.extend(road_samples(debug, estimator))
+                    debug.clear()
                 if not args.clean:
                     draw_title(out)
                     draw_zone(out, zone)
                 if writer is not None:
                     writer.write(out)
+                    if debug is not None and calib is not None:
+                        # the road grid follows in a second pass, once the whole trail is known
+                        masks.write(np.packbits((out != frame).any(2)).tobytes())
+                        shakes.append(stabilizer.last if stabilizer else None)
                 count += 1
                 if not args.headless:
                     scale = min(1, 960 / out.shape[0])
@@ -387,6 +476,9 @@ def run_file(args):
                 raise RuntimeError('Video contains no readable frames')
             if writer is not None:
                 writer.close()
+                if debug is not None and calib is not None:
+                    masks.close()
+                    silent = add_road_grid(silent, Path(tmp), calib, road_axis(driving_points(road_points, moved)), shakes, fps)
                 import imageio_ffmpeg
                 args.output.parent.mkdir(parents=True, exist_ok=True)
                 subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-v', 'error', '-n', '-i', str(silent), '-i', args.source, '-map', '0:v:0', '-map', '1:a:0?', '-c:v', 'copy', '-c:a', 'aac', '-t', str(count / fps), '-movflags', '+faststart', str(args.output)], check=True)
@@ -423,6 +515,7 @@ def main():
     parser.add_argument('--imgsz', type=int, help='YOLO input size (default: 960 for files, 640 live)')
     parser.add_argument('--max-frames', type=int, default=0, help='0 processes the entire clip')
     parser.add_argument('--clean', action='store_true', help='Hide title, status box and zone outline')
+    parser.add_argument('--show-points', action='store_true', help='Draw what the speed is measured from: tyre contact points, ground point and its track, calibration rectangle')
     parser.add_argument('--show-standing', action='store_true', help='Also outline standing (parked) vehicles; they never get a km/h')
     parser.add_argument('--calib', help='Calibration JSON from calibrate.py; enables km/h')
     parser.add_argument('--stabilize', action='store_true', help='Compensate camera shake (hand-held videos)')

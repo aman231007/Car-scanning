@@ -54,6 +54,7 @@ python main.py --source verkehr.mp4 --output test.mp4 --headless --max-frames 60
 | `--decoder` | auto | `ffmpeg` erzwingt FFmpeg statt OpenCV |
 | `--clean` | aus | Titelbox, Live-Statusbox und Zonenrahmen ausblenden |
 | `--show-standing` | aus | auch stehende (parkende) Fahrzeuge umranden, sie bekommen trotzdem nie km/h |
+| `--show-points` | aus | zeigt, womit gemessen wird: Straßen-Raster entlang der Fahrlinie (aus der roten Spur aller fahrenden Autos; bei Dateien in einem 2. Durchgang, live laufend; nur Anzeige, ändert keine km/h), Reifen-Aufstandspunkte (gelb), Bodenpunkt in Metern (rot), Spur der letzten Sekunden und die Gerade durch die Bodenpunkte im Messfenster (m/s und km/h; das große km/h-Schild ist der Median der letzten 5 solcher Werte); nicht gemessene Autos grau mit Grund (Bildrand, Objektiv-Rand, doppelt) |
 | `--calib` | keins | Kalibrierung (JSON von `calibrate.py`), schaltet km/h ein |
 | `--stabilize` | aus | Verwacklung herausrechnen (Handyvideo ohne Stativ) |
 | `--speed-window` | 1.0 | Sekunden Verlauf pro Geschwindigkeitswert |
@@ -68,8 +69,10 @@ python main.py --source verkehr.mp4 --output test.mp4 --headless --max-frames 60
 | `blitzer/camera.py` | `LiveSource`: Kamera/Stream/Datei in eigenem Thread, immer nur das neueste Bild |
 | `blitzer/overlay.py` | `render()` und `draw_title()`: Masken, Umrisse, Labels |
 | `calibrate.py` | erstellt eine Kalibrierung: Rechteck anklicken oder Kameramodell |
-| `blitzer/calibration.py` | Homographie Pixel → Meter auf der Fahrbahn |
-| `blitzer/speed.py` | Geschwindigkeit pro Track aus 1 s Verlauf (Gerade durch Weg über Zeit) |
+| `estimate_lens.py` | schätzt die Objektiv-Verzerrung (`lens_k`) aus vorbeifahrenden Autos |
+| `blitzer/calibration.py` | Objektiv-Entzerrung + Homographie Pixel → Meter auf der Fahrbahn |
+| `blitzer/ground.py` | Reifen-Aufstandspunkte aus der Segmentierungsmaske (sonst Box-Ecken) |
+| `blitzer/speed.py` | Geschwindigkeit pro Fahrzeug: live aus 1 s Verlauf, am Ende über die ganze Durchfahrt; ID-Wechsel werden zusammengeführt |
 | `blitzer/motion.py` | `MotionGate`: fährt das Fahrzeug oder steht es (Verwacklung herausgerechnet) |
 | `blitzer/stabilize.py` | Verwacklung ausgleichen (ORB-Merkmale, Fahrzeuge ausgeblendet) |
 | `blitzer/violations.py` | Limit, Blitzerfoto, CSV (Phase 5, noch leer) |
@@ -115,6 +118,13 @@ Die Kalibrierung muss zur Kamera passen: dieselbe Position und dasselbe Seitenve
 
 ## Testvideo für die Genauigkeit
 
+Was die Messung genau macht: Bodenpunkt jedes Fahrzeugs = Mitte zwischen den beiden Reifen-Aufstandspunkten (aus der Segmentierungsmaske; ohne Maske die unteren Box-Ecken), beide erst entzerrt und in Meter umgerechnet. Die Zeit kommt aus den Zeitstempeln der Videodatei. Was dabei hilft:
+
+- Stativ statt Hand: kein Wackeln, `--stabilize` unnötig.
+- 30 fps oder mehr: Ein quer fahrendes Auto mit 50 km/h ist oft nur eine Sekunde ganz im Bild, bei 7 fps sind das 7 Messpunkte, bei 30 fps 30.
+- Kamera so, dass die Autos möglichst lange ganz im Bild sind (schräg statt genau quer).
+- Ein Segmentierungsmodell (`-seg`, Standard bei Dateien), sonst fehlen die Reifenpunkte.
+
 Für spätere Messungen braucht es ein Video mit bekannter Geschwindigkeit: Kamera fest auf ein Stativ, erhöht, 30 fps oder mehr. Ein Auto fährt mit Tempomat einmal 30 und einmal 50 km/h vorbei, am besten mehrmals. Notiere zu jeder Fahrt die Tacho-Geschwindigkeit und miss eine Strecke auf der Fahrbahn mit dem Maßband (zum Beispiel eine Leitlinie), das wird die Kalibrierung.
 
 ## Geschwindigkeit messen
@@ -133,13 +143,47 @@ Für spätere Messungen braucht es ein Video mit bekannter Geschwindigkeit: Kame
    python calibrate.py --source verkehr.mp4 --out calib/x.json --camera --focal 1540 --height 1.6 --horizon 463
    ```
 
+   Weitwinkel- und Überwachungskameras biegen gerade Linien zum Rand hin (tonnenförmige Verzerrung, Handy: keine). Den Wert dafür schätzt `estimate_lens.py` aus einem Video, in dem Autos quer durchs Bild fahren: Der Abstand zwischen Vorder- und Hinterrad muss überall gleich sein. Ohne bekannte Geschwindigkeit:
+
+   ```powershell
+   python estimate_lens.py --source verkehr.mp4 --calib calib/strasse.json --out calib/strasse_lens.json
+   ```
+
+   Oder von Hand mit `calibrate.py ... --lens-k -0.4` (typisch −0,3 bis −0,6).
+
 2. Messen:
 
    ```powershell
    python main.py --source verkehr.mp4 --calib calib/strasse.json --output blitzer.mp4
    ```
 
-   Am Ende steht pro Fahrzeug die letzte gemessene Geschwindigkeit in der Konsole, im Video steht sie am Label. Bei Handyvideos ohne Stativ `--stabilize` dazunehmen.
+   Am Ende steht pro Fahrzeug in der Konsole: `pass` = Gerade durch alle Messpunkte der Durchfahrt (am genauesten bei gleichbleibendem Tempo) und `last` = letzter Wert (besser, wenn das Auto noch beschleunigt), im Video steht sie am Label. Bei Handyvideos ohne Stativ `--stabilize` dazunehmen.
+
+## Test mit fremden Videos: ForeSpeed (14.12.2026)
+
+[ForeSpeed](https://github.com/ampedsoftware/forespeed) (CC BY-NC 4.0): Überwachungskameras filmen einen Ford F-150, der quer mit 30 bis 31 mph (48 bis 50 km/h, laut Paper) vorbeifährt. Auf der Fahrbahn ist ein Rechteck von 256 × 144 Zoll (6,50 × 3,66 m) zwischen den Betonfugen ausgemessen. Kalibrierungen: `calib/forespeed/`.
+
+Der erste Lauf maß rund 30 % zu wenig. Ursachen und Umbau:
+
+- Der Bodenpunkt war die Pixelmitte der Box. Bei einem quer fahrenden Auto ist das wegen Perspektive und Objektiv nicht die Mitte des Autos. Jetzt werden die beiden unteren Ecken einzeln in Meter umgerechnet und gemittelt.
+- Starke Weitwinkel-Verzerrung: neue Option `--lens-k`. Der Wert wurde ohne die echten Geschwindigkeiten bestimmt, nur so, dass der Pickup überall im Bild gleich lang ist (dann stimmt auch der Radstand: 3,66 statt 3,68 m).
+- Boxen, die den Bildrand berühren (1,5 % der Breite), werden nicht gemessen.
+- Quer fahrende Autos sind oft nur eine Sekunde zu sehen: Die Bewegungserkennung entscheidet bei deutlicher Bewegung schon nach 0,3 s, und eine Messung braucht nur noch 4 Punkte über 0,3 s.
+
+Zweiter Umbau (Reifenpunkte, `estimate_lens.py`, Zeitstempel der Datei, Wert über die ganze Durchfahrt, ID-Wechsel zusammengeführt, halb sichtbare Autos aussortiert). `lens_k` jeweils nur aus Durchfahrt 2 geschätzt (Kasa −0,48, Lorex −0,32), ohne die echten Geschwindigkeiten:
+
+| Kamera | Durchfahrt | echt | 1. Lauf | 1. Umbau | jetzt (`pass`) | Abweichung |
+| --- | --- | --- | --- | --- | --- | --- |
+| Kasa 1080p, 15 fps | 2 | 48,3 km/h | 33,6 | 42,0 | 45,8 | −5 % |
+| | 4 | 49,9 km/h | 41,1 | 46,8 | 47,9 | −4 % |
+| | 6 | 48,3 km/h | 32,4 | 38,2 | 48,8 | +1 % |
+| Lorex 4K, 7 fps | 2 | 48,3 km/h | – | 42,3 | 48,3 | 0 % |
+| | 4 | 49,9 km/h | 31,6 | 40,9 | 44,3 | −11 % |
+| | 6 | 48,3 km/h | 34,2 | 40,7 | 44,0 | −9 % |
+
+Im Schnitt −5 % (erster Lauf −29 %). Die „echten“ Werte sind im Paper nur ganze mph; eine Messung über den Radstand ergab bei Kasa 2 rund 46 km/h. Lorex bleibt schwächer: nur 7 fps, also 5 bis 7 Messpunkte pro Durchfahrt.
+
+Eigene iPhone-Videos mit dem Umbau (letzter Wert, das Auto beschleunigt bis zum Ende): 33,1 km/h (Tacho 33) und 52,8 km/h (Tacho 50), vorher 31,9 und 50,7. Beide rund 4 % höher, weil die Reifenpunkte etwas anders liegen als die Box-Unterkante. Die Brennweite dieser Kalibrierung war damals an den Tacho angepasst und nicht gemessen; eine ausgemessene Strecke auf der Straße würde das klären.
 
 ## Ergebnis der Testvideos (13.12.2026)
 

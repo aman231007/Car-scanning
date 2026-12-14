@@ -10,6 +10,9 @@ Mode 2, camera model (no clicks, when nothing was measured):
     python calibrate.py --source video.mp4 --out calib/x.json --camera --focal 1540 --height 1.6 --horizon 463
     focal and horizon in pixels at --width 1920 (scaled to the frame width here).
 
+Wide-angle / security cameras: add --lens-k (e.g. -0.4) so straight road lines
+and passing cars are not bent towards the image edges; see blitzer/calibration.py.
+
 The calibration belongs to the first frame at the given --width; main.py
 rescales it to its own --width. With a hand-held video use main.py --stabilize.
 """
@@ -78,6 +81,7 @@ def main():
     parser.add_argument('--focal', type=float, help='Focal length in pixels at --width')
     parser.add_argument('--height', type=float, help='Camera height above the road in metres')
     parser.add_argument('--horizon', type=float, help='Image row of the road horizon at --width')
+    parser.add_argument('--lens-k', type=float, default=0.0, help='Lens distortion (division model, negative = barrel): 0 for phones, about -0.3 to -0.6 for wide-angle security cameras')
     args = parser.parse_args()
 
     frame = first_frame(args.source, args.width, args.decoder)
@@ -96,7 +100,7 @@ def main():
         else:
             parser.error('Give --rect, --world or --camera')
         image = click_points(frame, len(world))
-        calib = Calibration.from_points(image, world, width, source=Path(args.source).name)
+        calib = Calibration.from_points(image, world, width, lens_k=args.lens_k, image_height=height, source=Path(args.source).name)
     calib.save(args.out)
     print(f'Saved {args.out} (image width {width}px)')
 

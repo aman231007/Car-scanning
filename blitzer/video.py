@@ -16,6 +16,8 @@ class VideoReader:
             self.fps = self.cap.get(cv2.CAP_PROP_FPS)
             if ok and self.fps > 0 and np.isfinite(self.fps):
                 self.first = frame
+                self.first_time = self._position()
+                self.last_time = None
                 return
             self.cap.release()
             self.cap = None
@@ -40,12 +42,28 @@ class VideoReader:
         width, height = self.size
         return np.frombuffer(data, np.uint8).reshape(height, width, 3).copy()
 
+    def _position(self):
+        value = self.cap.get(cv2.CAP_PROP_POS_MSEC) / 1000
+        return value if np.isfinite(value) else None
+
+    def timestamp(self):
+        """Presentation time (s) of the frame read last, from the file; None if unknown.
+
+        Security cameras often record with a variable frame rate, so frame
+        number / fps can be off by a frame or two; the file's own timestamps are not.
+        """
+        return getattr(self, 'last_time', None)
+
     def read(self):
         if self.first is not None:
             frame, self.first = (self.first, None)
+            if self.cap is not None:
+                self.last_time = self.first_time
             return (True, frame)
         if self.cap is not None:
-            return self.cap.read()
+            ok, frame = self.cap.read()
+            self.last_time = self._position() if ok else None
+            return ok, frame
         frame = self._next_frame()
         return (frame is not None, frame)
 
