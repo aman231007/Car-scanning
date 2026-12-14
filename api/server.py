@@ -10,7 +10,7 @@ survives a restart.
 
 Endpoints (all JSON unless noted):
     POST   /api/jobs                 multipart: video, limit, show_points, show_standing,
-                                     camera_height, calib  -> {id}
+                                     camera_height, calib, stabilize, stride (default 2)  -> {id}
     GET    /api/jobs                 history, newest first
     GET    /api/jobs/{id}            {status, progress, step, eta_s, error, ...}
     GET    /api/jobs/{id}/result     {video_url, cars: [{id, kmh, t_s, snapshot_url, ...}], ...}
@@ -53,6 +53,9 @@ EXTENSIONS = {'.mp4', '.mov', '.m4v', '.avi', '.mkv', '.webm'}
 DEFAULT_FOCAL_AT_1920 = 1670.0
 DEFAULT_HORIZON = 0.43
 DEFAULT_HEIGHT_M = 1.6
+# Detect every 2nd frame by default: about twice as fast on a laptop CPU, km/h
+# still from the real frame times (main.py --stride). Override per job.
+DEFAULT_STRIDE = int(os.environ.get('BLITZER_STRIDE', 2))
 WIDTH = 1080
 UNREADABLE = 'Das Video konnte nicht gelesen werden (Datei beschädigt oder Format nicht unterstützt).'
 STEPS = ['Hochladen', 'Autos erkennen', 'Geschwindigkeit messen', 'Video rendern']
@@ -188,6 +191,7 @@ def _run(job_id):
             command.append('--show-standing')
         if params.get('stabilize'):
             command.append('--stabilize')
+        command += ['--stride', str(params.get('stride') or 1)]
         log_path = folder / 'log.txt'
         with log_path.open('w', encoding='utf-8') as log:
             process = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -336,7 +340,7 @@ def calibrations():
 @app.post('/api/jobs', status_code=201)
 async def create_job(video: UploadFile = File(...), limit: float = Form(50), show_points: str = Form('false'),
                      show_standing: str = Form('false'), camera_height: float | None = Form(None),
-                     calib: str | None = Form(None), stabilize: str = Form('true')):
+                     calib: str | None = Form(None), stabilize: str = Form('true'), stride: int = Form(DEFAULT_STRIDE)):
     suffix = Path(video.filename or '').suffix.lower()
     if suffix not in EXTENSIONS:
         raise HTTPException(415, f'Dateiformat nicht unterstützt ({suffix or "ohne Endung"}). Erlaubt: mp4, mov, m4v, avi, mkv, webm.')
@@ -344,6 +348,8 @@ async def create_job(video: UploadFile = File(...), limit: float = Form(50), sho
         raise HTTPException(422, 'Tempolimit muss zwischen 5 und 300 km/h liegen.')
     if camera_height is not None and not 0.2 <= camera_height <= 30:
         raise HTTPException(422, 'Kamerahöhe muss zwischen 0,2 und 30 m liegen.')
+    if not 1 <= stride <= 4:
+        raise HTTPException(422, 'stride muss zwischen 1 und 4 liegen.')
     if calib and calib not in _calib_presets():
         raise HTTPException(422, f'Kalibrierung "{calib}" gibt es nicht. Verfügbar: {", ".join(_calib_presets())}')
     job_id = uuid.uuid4().hex[:12]
@@ -366,7 +372,7 @@ async def create_job(video: UploadFile = File(...), limit: float = Form(50), sho
     job = dict(id=job_id, status='queued', progress=0, step=STEPS[0], eta_s=None, error=None, message=None,
                filename=Path(video.filename).name, input=target.name, size_bytes=size, created_at=_now(), finished_at=None,
                params=dict(limit=limit, show_points=_flag(show_points), show_standing=_flag(show_standing),
-                           camera_height=camera_height or DEFAULT_HEIGHT_M, calib=calib or None, stabilize=_flag(stabilize)),
+                           camera_height=camera_height or DEFAULT_HEIGHT_M, calib=calib or None, stabilize=_flag(stabilize), stride=stride),
                cars=None)
     with _lock:
         _jobs[job_id] = job
