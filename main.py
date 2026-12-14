@@ -12,6 +12,7 @@ import os
 import subprocess
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 ROOT = Path(__file__).resolve().parent
 os.environ.setdefault('YOLO_CONFIG_DIR', str(ROOT / '.cache' / 'ultralytics'))
 import cv2
@@ -46,7 +47,7 @@ def source_fingerprint():
 def calib_signature(path):
     return Path(path).read_text(encoding='utf-8') if path else None
 
-def ground_speeds(result, offset, frame, t, calib, stabilizer, estimator, margin=0.015, duplicate=2.0, debug=None):
+def ground_speeds(result, offset, frame, t, calib, stabilizer, estimator, margin=0.015, duplicate=2.0, debug=None, shake=None):
     """Feed the ground point of every fully visible tracked vehicle to the speed estimator.
 
     Ground point = middle of the two tyre contact points (blitzer/ground.py),
@@ -54,13 +55,13 @@ def ground_speeds(result, offset, frame, t, calib, stabilizer, estimator, margin
     in the same frame are one vehicle detected twice (e.g. as car and truck):
     only the larger box is measured. With a `debug` list, every vehicle's
     contact points and the reason it was skipped are appended for drawing.
+    `shake` is the stabilizer's matrix when it was already computed elsewhere
+    (the file pipeline runs the stabilizer in parallel to the next detection).
     """
-    boxes = np.zeros((0, 4))
-    if result is not None and len(result.boxes):
-        measured = getattr(result, 'measured_xyxy', None)
-        boxes = (result.boxes.xyxy.cpu().numpy() if measured is None else measured) + [*offset, *offset]
+    boxes = frame_boxes(result, offset)
     # register every frame, so the first frame is the stabilizer's reference
-    shake = stabilizer.update(frame, boxes) if stabilizer is not None else None
+    if stabilizer is not None:
+        shake = stabilizer.update(frame, boxes)
     if result is None or result.boxes.id is None:
         return {}
     ids = result.boxes.id.int().cpu().tolist()
@@ -125,6 +126,13 @@ def add_road_grid(video, folder, calib, road, shakes, fps):
         writer.kill()
     return result
 
+def frame_boxes(result, offset):
+    """Measured vehicle boxes of one detection result in frame pixels."""
+    if result is None or not len(result.boxes):
+        return np.zeros((0, 4))
+    measured = getattr(result, 'measured_xyxy', None)
+    return (result.boxes.xyxy.cpu().numpy() if measured is None else measured) + [*offset, *offset]
+
 def moving_tracks(result, offset, frame, t, gate):
     """Track id -> True while the vehicle moves (parked cars stay tracked but hidden)."""
     if result is None or result.boxes.id is None:
@@ -156,7 +164,7 @@ def prepared_preview(args):
     """Render in a cancellable process; keep all GUI calls on the main thread."""
     source = Path(args.source).resolve()
     model = Path(args.model)
-    signature = dict(source=str(source), size=source.stat().st_size, mtime=source.stat().st_mtime_ns, width=args.width, road_top=args.road_top, model=str(model.resolve()), model_mtime=model.stat().st_mtime_ns if model.exists() else None, device=args.device, imgsz=args.imgsz, clean=args.clean, max_frames=args.max_frames, decoder=args.decoder, calib=calib_signature(args.calib), stabilize=args.stabilize, speed_window=args.speed_window, max_distance=args.max_distance, zone=args.zone, half=args.half, show_standing=args.show_standing, show_points=args.show_points, code=source_fingerprint())
+    signature = dict(source=str(source), size=source.stat().st_size, mtime=source.stat().st_mtime_ns, width=args.width, road_top=args.road_top, model=str(model.resolve()), model_mtime=model.stat().st_mtime_ns if model.exists() else None, device=args.device, backend=args.backend, imgsz=args.imgsz, clean=args.clean, max_frames=args.max_frames, decoder=args.decoder, calib=calib_signature(args.calib), stabilize=args.stabilize, speed_window=args.speed_window, max_distance=args.max_distance, zone=args.zone, half=args.half, show_standing=args.show_standing, show_points=args.show_points, code=source_fingerprint())
     digest = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()[:20]
     cache = ROOT / '.cache' / 'previews'
     cache.mkdir(parents=True, exist_ok=True)
@@ -168,7 +176,7 @@ def prepared_preview(args):
             print('Preparing smooth playback (first run only). Focus the video window and press Q/Esc to cancel.', flush=True)
             with tempfile.TemporaryDirectory(dir=cache) as temporary:
                 pending = Path(temporary) / 'preview.mp4'
-                command = [sys.executable, str(Path(__file__).resolve()), '--headless', '--source', str(source), '--output', str(pending), '--decoder', args.decoder, '--width', str(args.width), '--road-top', str(args.road_top), '--model', args.model, '--device', args.device, '--imgsz', str(args.imgsz), '--max-frames', str(args.max_frames)]
+                command = [sys.executable, str(Path(__file__).resolve()), '--headless', '--source', str(source), '--output', str(pending), '--decoder', args.decoder, '--width', str(args.width), '--road-top', str(args.road_top), '--model', args.model, '--device', args.device, '--backend', args.backend, '--imgsz', str(args.imgsz), '--max-frames', str(args.max_frames)]
                 if args.clean:
                     command.append('--clean')
                 if args.zone:
@@ -239,13 +247,50 @@ def resolve_device(device):
         return 'mps'
     return 'cpu'
 
-def load_model(path):
-    """Local weights if present, otherwise let Ultralytics download them by name."""
+def load_model(path, backend='torch'):
+    """Local weights if present, otherwise let Ultralytics download them by name.
+
+    With backend 'openvino' the PyTorch weights are exported once to an
+    OpenVINO folder next to them (same network, same weights) and that folder
+    is loaded instead: on a CPU it runs the same model about 4-5 times faster.
+    """
     from ultralytics import YOLO
     path = Path(path)
     if not path.exists() and path.parent == ROOT / 'models':
         path = Path(path.name)
+    if backend == 'openvino' and path.suffix == '.pt':
+        return YOLO(str(openvino_export(path)))
     return YOLO(str(path))
+
+def openvino_export(weights):
+    """Folder of the OpenVINO export of `weights`, made on first use.
+
+    Exported with dynamic input size, so every --imgsz and --zone crop works
+    with one export. A new .pt file (newer than the export) is exported again.
+    """
+    from ultralytics import YOLO
+    model = YOLO(str(weights))
+    weights = Path(model.ckpt_path or weights)
+    folder = weights.with_name(f'{weights.stem}_openvino_model')
+    meta = folder / 'metadata.yaml'
+    fresh = meta.exists() and meta.stat().st_mtime >= weights.stat().st_mtime and 'dynamic: true' in meta.read_text(encoding='utf-8')
+    if not fresh:
+        print(f'Exporting {weights.name} to OpenVINO (first run only, about a minute)...', flush=True)
+        model.export(format='openvino', dynamic=True, half=False, verbose=False)
+    return folder
+
+def resolve_backend(backend, device):
+    """'auto' runs on OpenVINO when inference is on the CPU and OpenVINO is installed."""
+    if backend != 'auto':
+        return backend
+    if device != 'cpu':
+        return 'torch'
+    try:
+        import openvino  # noqa: F401
+    except ImportError:
+        print('Tip: pip install openvino makes the CPU about 4x faster (same model, same results).', flush=True)
+        return 'torch'
+    return 'openvino'
 
 def zone_rect(frame, args):
     """Detection zone in frame pixels: --zone fractions, or everything below --road-top."""
@@ -257,10 +302,13 @@ class Detector:
     """YOLO + ByteTrack on the zone crop; one place for model options."""
 
     def __init__(self, args):
-        self.model = load_model(args.model)
         self.device = resolve_device(args.device)
+        self.backend = resolve_backend(args.backend, self.device)
+        self.model = load_model(args.model, self.backend)
         segment = self.model.task == 'segment'
         self.options = dict(classes=[2, 5, 7], conf=0.35, iou=0.65, imgsz=args.imgsz, device=self.device, verbose=False)
+        if self.backend == 'openvino':
+            self.options['device'] = 'cpu'
         if args.half and self.device != 'cpu':
             self.options['half'] = True
         if segment:
@@ -310,7 +358,7 @@ def run_live(args):
     # load the model first: a file source starts playing as soon as it is opened
     detect = Detector(args)
     source = LiveSource(args.source, size=args.cam_size, fps=args.cam_fps, loop=args.loop)
-    print(f'Live: {source.name} at {source.fps:.1f} FPS, model {Path(args.model).name}, imgsz {args.imgsz}, device {detect.device}. Q / Esc or Ctrl+C to stop.', flush=True)
+    print(f'Live: {source.name} at {source.fps:.1f} FPS, model {Path(args.model).name}, imgsz {args.imgsz}, device {detect.device} ({detect.backend}). Q / Esc or Ctrl+C to stop.', flush=True)
     calib = Calibration.load(args.calib) if args.calib else None
     estimator = SpeedEstimator(window=args.speed_window, max_distance=args.max_distance)
     stabilizer = Stabilizer() if args.stabilize else None
@@ -430,21 +478,20 @@ def run_file(args):
                 writer = FrameWriter(silent, fps)
             masks = (Path(tmp) / 'masks.bin').open('wb') if debug is not None and args.output else None
             shakes = []
-            while True:
-                start = time.monotonic()
-                ok, frame = cap.read()
-                if not ok:
-                    break
-                t = frame_time(cap, count, fps, last_t)
-                last_t = t
-                frame = resize(frame, args.width)
-                zone = zone_rect(frame, args)
-                result, offset = detect(frame, zone)
+            # Detection of frame n+1 runs while a worker thread stabilizes frame n
+            # (both release the GIL): same results as one after the other, less waiting.
+            stabilizing = ThreadPoolExecutor(1) if stabilizer is not None and calib is not None else None
+            pending = None
+            stopped = False
+
+            def finish(job):
+                """Measure, draw and write one detected frame; True to stop."""
+                nonlocal count
+                frame, t, zone, result, offset, shake, began = job
                 speeds = {}
                 if calib is not None:
-                    if calib.image_width != frame.shape[1]:
-                        calib = calib.scaled_to(frame.shape[1])
-                    speeds = ground_speeds(result, offset, frame, t, calib, stabilizer, estimator, debug=debug)
+                    shake = shake.result() if shake is not None else None
+                    speeds = ground_speeds(result, offset, frame, t, calib, None if stabilizing else stabilizer, estimator, debug=debug, shake=shake)
                 moving = moving_tracks(result, offset, frame, t, gate)
                 moved.update(estimator.canonical(k) for k, v in moving.items() if v)
                 out = render(frame, result, offset, visible_speeds(speeds, moving), None if args.show_standing else moving)
@@ -460,18 +507,42 @@ def run_file(args):
                     if debug is not None and calib is not None:
                         # the road grid follows in a second pass, once the whole trail is known
                         masks.write(np.packbits((out != frame).any(2)).tobytes())
-                        shakes.append(stabilizer.last if stabilizer else None)
+                        shakes.append(shake)
                 count += 1
+                if count % 60 == 0:
+                    print(f'Processed {count} frames', flush=True)
                 if not args.headless:
                     scale = min(1, 960 / out.shape[0])
                     cv2.imshow(WINDOW, cv2.resize(out, None, fx=scale, fy=scale))
-                    delay = max(1, round(1000 / fps - (time.monotonic() - start) * 1000))
+                    delay = max(1, round(1000 / fps - (time.monotonic() - began) * 1000))
                     if exit_requested(delay):
+                        return True
+                return bool(args.max_frames and count >= args.max_frames)
+
+            try:
+                read = 0
+                while not stopped:
+                    began = time.monotonic()
+                    ok, frame = cap.read() if not (args.max_frames and read >= args.max_frames) else (False, None)
+                    if not ok:
                         break
-                if args.max_frames and count >= args.max_frames:
-                    break
-                if count % 60 == 0:
-                    print(f'Processed {count} frames', flush=True)
+                    t = frame_time(cap, read, fps, last_t)
+                    last_t = t
+                    read += 1
+                    frame = resize(frame, args.width)
+                    if calib is not None and calib.image_width != frame.shape[1]:
+                        calib = calib.scaled_to(frame.shape[1])
+                    zone = zone_rect(frame, args)
+                    result, offset = detect(frame, zone)
+                    shake = stabilizing.submit(stabilizer.update, frame, frame_boxes(result, offset)) if stabilizing else None
+                    if pending is not None:
+                        stopped = finish(pending)
+                    pending = (frame, t, zone, result, offset, shake, began)
+                if pending is not None and not stopped:
+                    finish(pending)
+            finally:
+                if stabilizing is not None:
+                    stabilizing.shutdown(cancel_futures=True)
             if not count:
                 raise RuntimeError('Video contains no readable frames')
             if writer is not None:
@@ -511,6 +582,7 @@ def main():
     parser.add_argument('--zone', type=float, nargs=4, metavar=('X1', 'Y1', 'X2', 'Y2'), help='Detection zone as fractions of the frame, e.g. 0 0.4 1 1; only this crop goes to YOLO')
     parser.add_argument('--model', help=f'YOLO weights (default: {FILE_MODEL.name} for files, {LIVE_MODEL.name} live)')
     parser.add_argument('--device', default='auto', help='auto (CUDA, then MPS, then CPU), cpu, mps or a CUDA index like 0')
+    parser.add_argument('--backend', choices=['auto', 'torch', 'openvino'], default='auto', help='auto: OpenVINO on the CPU (about 4x faster, same model), PyTorch on a GPU')
     parser.add_argument('--half', action='store_true', help='FP16 inference on a GPU (faster on NVIDIA)')
     parser.add_argument('--imgsz', type=int, help='YOLO input size (default: 960 for files, 640 live)')
     parser.add_argument('--max-frames', type=int, default=0, help='0 processes the entire clip')
