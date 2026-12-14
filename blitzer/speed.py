@@ -49,8 +49,9 @@ class SpeedEstimator:
         value = float(np.median(recent))
         if value < self.standing:
             value = 0.0
-        entry = self.summary.setdefault(track_id, dict(first=t, max=0.0))
-        entry.update(last=value, last_time=t, max=max(entry['max'], value), distance=float(data[-1, 2]))
+        entry = self.summary.setdefault(track_id, dict(first=t, max=0.0, values=[]))
+        entry['values'].append(value)
+        entry.update(median=float(np.median(entry['values'])), last=value, last_time=t, max=max(entry['max'], value), distance=float(data[-1, 2]))
         return value
 
     def current(self, track_id):

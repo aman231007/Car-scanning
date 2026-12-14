@@ -13,7 +13,9 @@ relative to the scene, and independently of the calibration:
   the box height (so near and far cars are judged alike), per second.
 - Hysteresis: a track becomes moving above `start` and only falls back to
   standing after staying below `stop` for `hold` seconds. Until a track has
-  `window` seconds of history it counts as standing.
+  `window` seconds of history it counts as standing, unless it already moves
+  clearly (twice `start`) over at least `early` seconds: a car crossing the
+  picture is often visible for barely a second and must be measured at once.
 - A box partly hidden behind a nearer vehicle changes shape without moving.
   While that lasts the track keeps its state and its history starts over.
 """
@@ -24,8 +26,9 @@ import numpy as np
 
 
 class MotionGate:
-    def __init__(self, window=1.0, start=0.25, stop=0.10, hold=1.0, work_width=480, forget=2.0):
+    def __init__(self, window=1.0, start=0.25, stop=0.10, hold=1.0, work_width=480, forget=2.0, early=0.3):
         self.window = window
+        self.early = early
         self.start = start
         self.stop = stop
         self.hold = hold
@@ -76,7 +79,7 @@ class MotionGate:
 
     def _decide(self, identity, t, points):
         span = points[-1][0] - points[0][0]
-        if span < self.window * 0.8 or len(points) < 4:
+        if span < self.early or len(points) < 3:
             return self.moving.get(identity, False)
         data = np.array(points)
         third = max(1, len(data) // 3)
@@ -86,6 +89,10 @@ class MotionGate:
         growth = abs(np.log(late[3] / early[3]))
         # the medians are about two thirds of the window apart
         score = max(shift, growth) / (span * 2 / 3)
+        if span < self.window * 0.8 or len(points) < 4:
+            if score >= 2 * self.start:
+                return True
+            return self.moving.get(identity, False)
         if score >= self.start:
             self.still_since.pop(identity, None)
             return True

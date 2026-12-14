@@ -45,8 +45,14 @@ def source_fingerprint():
 def calib_signature(path):
     return Path(path).read_text(encoding='utf-8') if path else None
 
-def ground_speeds(result, offset, frame, t, calib, stabilizer, estimator):
-    """Feed the bottom centre of every tracked box to the speed estimator."""
+def ground_speeds(result, offset, frame, t, calib, stabilizer, estimator, margin=0.015):
+    """Feed the ground point of every fully visible tracked box to the speed estimator.
+
+    The ground point is the middle between the two bottom corners, taken in
+    metres (not in pixels): for a car passing sideways the pixel middle of the
+    box is not the middle of the car once perspective or lens distortion
+    stretch one end, which made such cars look up to 25 % slower.
+    """
     boxes = np.zeros((0, 4))
     if result is not None and len(result.boxes):
         measured = getattr(result, 'measured_xyxy', None)
@@ -57,14 +63,16 @@ def ground_speeds(result, offset, frame, t, calib, stabilizer, estimator):
         return {}
     ids = result.boxes.id.int().cpu().tolist()
     zx1, zy1, zx2, zy2 = zone_edges(offset, result)
-    ground = np.column_stack([(boxes[:, 0] + boxes[:, 2]) / 2, boxes[:, 3]])
+    left = np.column_stack([boxes[:, 0], boxes[:, 3]])
+    right = np.column_stack([boxes[:, 2], boxes[:, 3]])
     if shake is not None:
-        ground = Stabilizer.apply(shake, ground)
-    world = calib.to_world(ground)
+        left, right = Stabilizer.apply(shake, left), Stabilizer.apply(shake, right)
+    world = (calib.to_world(left) + calib.to_world(right)) / 2
+    # boxes touching the image or zone border are cut off: their ground point is wrong
+    edge = margin * frame.shape[1]
     speeds = {}
     for identity, box, point in zip(ids, boxes, world):
-        # a box cut off by the image or zone border has a wrong bottom centre
-        if box[0] > zx1 + 2 and box[2] < zx2 - 3 and box[3] < zy2 - 3:
+        if box[0] > zx1 + edge and box[2] < zx2 - edge and box[3] < zy2 - edge:
             estimator.update(identity, t, point)
         speeds[identity] = estimator.current(identity)
     estimator.prune(t)
@@ -92,9 +100,9 @@ def print_summary(estimator, start=0.0, moved=None):
     if not entries:
         print('No speeds measured (no moving vehicle lived long enough).')
         return
-    print('Speed per moving vehicle (last = shortly before leaving the image):')
+    print('Speed per moving vehicle (median over the whole pass, last = shortly before leaving the image):')
     for identity, entry in sorted(entries.items()):
-        print(f"  #{identity}: last {entry['last']:5.1f} km/h at {entry['last_time'] - start:5.2f} s "
+        print(f"  #{identity}: median {entry['median']:5.1f} km/h, last {entry['last']:5.1f} km/h at {entry['last_time'] - start:5.2f} s "
               f"(max {entry['max']:5.1f} km/h, {entry['distance']:4.1f} m away)")
 
 def prepared_preview(args):
