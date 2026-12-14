@@ -84,3 +84,111 @@ def draw_title(out, text='Vehicle segmentation'):
     cv2.rectangle(out, (12, 12), (min(out.shape[1] - 12, 460), 65), (23, 23, 23), -1)
     cv2.putText(out, text, (24, 46), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (240, 240, 240), 2, cv2.LINE_AA)
     return out
+
+
+POINT_FONT = cv2.FONT_HERSHEY_SIMPLEX
+
+
+def _text(out, text, org, color, scale=0.5, thick=1):
+    """Small label with a dark outline so it stays readable on any background."""
+    x, y = int(org[0]), int(org[1])
+    cv2.putText(out, text, (x, y), POINT_FONT, scale, (15, 15, 15), thick + 3, cv2.LINE_AA)
+    cv2.putText(out, text, (x, y), POINT_FONT, scale, color, thick, cv2.LINE_AA)
+
+
+def calibration_outline(calib):
+    """World corners (m) of the area the calibration was made from."""
+    meta = calib.meta
+    if meta.get('world_points'):
+        return np.asarray(meta['world_points'], np.float64)
+    # camera model: road strip 3 m left/right of the camera axis, 4 .. 40 m ahead
+    return np.array([[-3, 4], [3, 4], [3, 40], [-3, 40]], np.float64)
+
+
+def _segment(calib, a, b, steps=24):
+    """A straight road line as image polyline (curves slightly with lens distortion)."""
+    world = np.linspace(a, b, steps)
+    return np.rint(calib.to_image(world)).astype(np.int32)
+
+
+def draw_calibration(out, calib):
+    """Road area of the calibration with a 1 m grid and the corner coordinates in metres.
+
+    This is the flat plane on which every tyre point is converted to metres.
+    """
+    scale = out.shape[1] / 1920
+    corners = calibration_outline(calib)
+    lo, hi = corners.min(0), corners.max(0)
+    grid = out.copy()
+    step = 1.0 if (hi - lo).max() <= 12 else 2.0
+    for x in np.arange(np.ceil(lo[0]), hi[0] + 1e-6, step):
+        cv2.polylines(grid, [_segment(calib, (x, lo[1]), (x, hi[1]))], False, (0, 200, 255), 1, cv2.LINE_AA)
+    for y in np.arange(np.ceil(lo[1]), hi[1] + 1e-6, step):
+        cv2.polylines(grid, [_segment(calib, (lo[0], y), (hi[0], y))], False, (0, 200, 255), 1, cv2.LINE_AA)
+    cv2.addWeighted(grid, 0.45, out, 0.55, 0, out)
+    for a, b in zip(corners, np.roll(corners, -1, axis=0)):
+        cv2.polylines(out, [_segment(calib, a, b)], False, (0, 200, 255), max(2, round(2 * scale)), cv2.LINE_AA)
+    for world, pixel in zip(corners, calib.to_image(corners)):
+        if 0 <= pixel[0] < out.shape[1] and 0 <= pixel[1] < out.shape[0]:
+            cv2.circle(out, tuple(np.rint(pixel).astype(int)), max(4, round(6 * scale)), (0, 200, 255), -1, cv2.LINE_AA)
+            _text(out, f'({world[0]:.1f} | {world[1]:.1f} m)', pixel + [8, -8], (0, 220, 255), 0.75 * max(scale, 0.7))
+    label = f'Kalibrier-Flaeche, Gitter {step:.0f} m'
+    _text(out, label, (14, out.shape[0] - 18), (0, 220, 255), 0.8 * max(scale, 0.7), 2)
+    return out
+
+
+def draw_points(out, notes, trails, t, estimator, moving=None, window=1.0, keep=2.5):
+    """What the speed calculation uses, per vehicle and frame.
+
+    yellow rings  = the two tyre contact points (lowest mask points, left and right half)
+    red dot       = ground point = middle of both, converted to metres (label = road x | y)
+    red trail     = ground points of the last seconds; the bright part is the last
+                    `window` seconds, over which the speed line is fitted
+    grey ring     = vehicle seen but not measured in this frame, with the reason
+    """
+    scale = max(out.shape[1] / 1920, 0.7) * 1.4
+    radius = max(5, round(7 * scale))
+    for note in notes:
+        identity = note['id']
+        if moving is not None and not moving.get(identity, False):
+            continue
+        contacts = np.asarray(note['contacts'], np.float64)
+        if note.get('skipped'):
+            for p in contacts:
+                cv2.circle(out, tuple(np.rint(p).astype(int)), radius, (170, 170, 170), 2, cv2.LINE_AA)
+            centre = contacts.mean(0)
+            _text(out, f'nicht gemessen: {note["skipped"]}', centre + [-60, 28 * scale], (200, 200, 200), 0.5 * scale)
+            continue
+        a, b = np.rint(contacts).astype(int)
+        cv2.line(out, tuple(a), tuple(b), (0, 230, 255), 1, cv2.LINE_AA)
+        for p in (a, b):
+            cv2.circle(out, tuple(p), radius, (0, 230, 255), 2, cv2.LINE_AA)
+        centre = contacts.mean(0)
+        world = note['world']
+        key = estimator.canonical(identity)
+        trails.setdefault(key, []).append((t, centre, np.asarray(world, np.float64)))
+        cv2.circle(out, tuple(np.rint(centre).astype(int)), radius, (40, 40, 255), -1, cv2.LINE_AA)
+        _text(out, f'Boden ({world[0]:.1f} | {world[1]:.1f} m)', centre + [radius + 4, 30 * scale], (120, 120, 255), 0.55 * scale)
+    for key in list(trails):
+        trail = [entry for entry in trails[key] if t - entry[0] <= keep]
+        if not trail:
+            del trails[key]
+            continue
+        trails[key] = trail
+        if trail[-1][0] != t:
+            continue
+        for (t0, p0, _), (t1, p1, _) in zip(trail, trail[1:]):
+            recent = t - t1 <= window
+            color = (40, 40, 255) if recent else (90, 90, 160)
+            cv2.line(out, tuple(np.rint(p0).astype(int)), tuple(np.rint(p1).astype(int)), color, 2 if recent else 1, cv2.LINE_AA)
+            cv2.circle(out, tuple(np.rint(p1).astype(int)), 2 if recent else 1, color, -1, cv2.LINE_AA)
+        inside = [entry for entry in trail if t - entry[0] <= window]
+        if len(inside) >= 2:
+            span = inside[-1][0] - inside[0][0]
+            distance = np.hypot(*(inside[-1][2] - inside[0][2]))
+            if span > 0.2:
+                start = inside[0][1]
+                cv2.circle(out, tuple(np.rint(start).astype(int)), radius, (40, 40, 255), 2, cv2.LINE_AA)
+                text = f'{distance:.1f} m in {span:.2f} s = {distance / span * 3.6:.0f} km/h'
+                _text(out, text, trail[-1][1] + [radius + 4, 56 * scale], (255, 255, 255), 0.55 * scale, 1)
+    return out

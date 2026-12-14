@@ -20,7 +20,7 @@ from blitzer.calibration import Calibration
 from blitzer.camera import LiveSource, is_camera, parse_source
 from blitzer.ground import contact_points
 from blitzer.motion import MotionGate
-from blitzer.overlay import draw_live_status, draw_title, draw_zone, render
+from blitzer.overlay import draw_calibration, draw_live_status, draw_points, draw_title, draw_zone, render
 from blitzer.speed import SpeedEstimator
 from blitzer.stabilize import Stabilizer
 from blitzer.video import FrameWriter, VideoReader
@@ -46,13 +46,14 @@ def source_fingerprint():
 def calib_signature(path):
     return Path(path).read_text(encoding='utf-8') if path else None
 
-def ground_speeds(result, offset, frame, t, calib, stabilizer, estimator, margin=0.015, duplicate=2.0):
+def ground_speeds(result, offset, frame, t, calib, stabilizer, estimator, margin=0.015, duplicate=2.0, debug=None):
     """Feed the ground point of every fully visible tracked vehicle to the speed estimator.
 
     Ground point = middle of the two tyre contact points (blitzer/ground.py),
     each converted to metres first. Two boxes closer than `duplicate` metres
     in the same frame are one vehicle detected twice (e.g. as car and truck):
-    only the larger box is measured.
+    only the larger box is measured. With a `debug` list, every vehicle's
+    contact points and the reason it was skipped are appended for drawing.
     """
     boxes = np.zeros((0, 4))
     if result is not None and len(result.boxes):
@@ -70,17 +71,23 @@ def ground_speeds(result, offset, frame, t, calib, stabilizer, estimator, margin
     order = np.argsort(-(boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1]))
     for i in order:
         box = boxes[i]
+        contacts = contact_points(box, polygons[i])
+        note = dict(id=ids[i], contacts=contacts, skipped=None) if debug is not None else {}
+        if debug is not None:
+            debug.append(note)
         # boxes touching the image or zone border are cut off: their ground point is wrong
         if not (box[0] > zx1 + edge and box[2] < zx2 - edge and box[3] < zy2 - edge):
+            note['skipped'] = 'Bildrand'
             continue
-        contacts = contact_points(box, polygons[i])
         if calib.lens_k and not calib.lens_reliable(contacts):
+            note['skipped'] = 'Objektiv-Rand'
             continue
-        if shake is not None:
-            contacts = Stabilizer.apply(shake, contacts)
-        point = calib.to_world(contacts).mean(axis=0)
+        world = calib.to_world(Stabilizer.apply(shake, contacts) if shake is not None else contacts)
+        point = world.mean(axis=0)
         if any(np.hypot(*(point - other)) < duplicate for other in fed):
+            note['skipped'] = 'doppelt'
             continue
+        note['world'] = point
         fed.append(point)
         estimator.update(ids[i], t, point, (box[2] - box[0]) / max(box[3] - box[1], 1.0))
     speeds = {identity: estimator.current(identity) for identity in ids}
@@ -118,7 +125,7 @@ def prepared_preview(args):
     """Render in a cancellable process; keep all GUI calls on the main thread."""
     source = Path(args.source).resolve()
     model = Path(args.model)
-    signature = dict(source=str(source), size=source.stat().st_size, mtime=source.stat().st_mtime_ns, width=args.width, road_top=args.road_top, model=str(model.resolve()), model_mtime=model.stat().st_mtime_ns if model.exists() else None, device=args.device, imgsz=args.imgsz, clean=args.clean, max_frames=args.max_frames, decoder=args.decoder, calib=calib_signature(args.calib), stabilize=args.stabilize, speed_window=args.speed_window, max_distance=args.max_distance, zone=args.zone, half=args.half, show_standing=args.show_standing, code=source_fingerprint())
+    signature = dict(source=str(source), size=source.stat().st_size, mtime=source.stat().st_mtime_ns, width=args.width, road_top=args.road_top, model=str(model.resolve()), model_mtime=model.stat().st_mtime_ns if model.exists() else None, device=args.device, imgsz=args.imgsz, clean=args.clean, max_frames=args.max_frames, decoder=args.decoder, calib=calib_signature(args.calib), stabilize=args.stabilize, speed_window=args.speed_window, max_distance=args.max_distance, zone=args.zone, half=args.half, show_standing=args.show_standing, show_points=args.show_points, code=source_fingerprint())
     digest = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()[:20]
     cache = ROOT / '.cache' / 'previews'
     cache.mkdir(parents=True, exist_ok=True)
@@ -143,6 +150,8 @@ def prepared_preview(args):
                     command.append('--stabilize')
                 if args.show_standing:
                     command.append('--show-standing')
+                if args.show_points:
+                    command.append('--show-points')
                 with (Path(temporary) / 'worker.log').open('w+') as log:
                     worker = subprocess.Popen(command, stdout=log, stderr=log)
                     try:
@@ -276,6 +285,8 @@ def run_live(args):
     stabilizer = Stabilizer() if args.stabilize else None
     gate = MotionGate()
     moved = set()
+    debug = [] if args.show_points else None
+    trails = {}
     writer = FrameWriter(args.output, source.fps, preset='veryfast') if args.output else None
     count = 0
     start = None
@@ -296,10 +307,14 @@ def run_live(args):
                     calib = calib.scaled_to(frame.shape[1])
             zone = zone_rect(frame, args)
             result, offset = detect(frame, zone)
-            speeds = ground_speeds(result, offset, frame, t, calib, stabilizer, estimator) if calib is not None else {}
+            speeds = ground_speeds(result, offset, frame, t, calib, stabilizer, estimator, debug=debug) if calib is not None else {}
             moving = moving_tracks(result, offset, frame, t, gate)
             moved.update(estimator.canonical(k) for k, v in moving.items() if v)
             out = render(frame, result, offset, visible_speeds(speeds, moving), None if args.show_standing else moving)
+            if debug is not None and calib is not None:
+                draw_calibration(out, calib)
+                draw_points(out, debug, trails, t, estimator, None if args.show_standing else moving, window=args.speed_window)
+                debug.clear()
             now = time.monotonic()
             if last is not None:
                 # exponential averages keep the display calm
@@ -370,6 +385,8 @@ def run_file(args):
     gate = MotionGate()
     moved = set()
     last_t = None
+    debug = [] if args.show_points else None
+    trails = {}
     try:
         detect = Detector(args)
         with tempfile.TemporaryDirectory() as tmp:
@@ -390,10 +407,14 @@ def run_file(args):
                 if calib is not None:
                     if calib.image_width != frame.shape[1]:
                         calib = calib.scaled_to(frame.shape[1])
-                    speeds = ground_speeds(result, offset, frame, t, calib, stabilizer, estimator)
+                    speeds = ground_speeds(result, offset, frame, t, calib, stabilizer, estimator, debug=debug)
                 moving = moving_tracks(result, offset, frame, t, gate)
                 moved.update(estimator.canonical(k) for k, v in moving.items() if v)
                 out = render(frame, result, offset, visible_speeds(speeds, moving), None if args.show_standing else moving)
+                if debug is not None and calib is not None:
+                    draw_calibration(out, calib)
+                    draw_points(out, debug, trails, t, estimator, None if args.show_standing else moving, window=args.speed_window)
+                    debug.clear()
                 if not args.clean:
                     draw_title(out)
                     draw_zone(out, zone)
@@ -450,6 +471,7 @@ def main():
     parser.add_argument('--imgsz', type=int, help='YOLO input size (default: 960 for files, 640 live)')
     parser.add_argument('--max-frames', type=int, default=0, help='0 processes the entire clip')
     parser.add_argument('--clean', action='store_true', help='Hide title, status box and zone outline')
+    parser.add_argument('--show-points', action='store_true', help='Draw what the speed is measured from: tyre contact points, ground point and its track, calibration rectangle')
     parser.add_argument('--show-standing', action='store_true', help='Also outline standing (parked) vehicles; they never get a km/h')
     parser.add_argument('--calib', help='Calibration JSON from calibrate.py; enables km/h')
     parser.add_argument('--stabilize', action='store_true', help='Compensate camera shake (hand-held videos)')

@@ -103,6 +103,27 @@ class Calibration:
         pts = self.undistort(pts, self.lens_k, self.image_width, self.meta.get('image_height'))
         return cv2.perspectiveTransform(pts.reshape(-1, 1, 2), self.matrix).reshape(-1, 2)
 
+    def to_image(self, points):
+        """Inverse of to_world: Nx2 road points in metres -> image points at the current frame width."""
+        pts = cv2.perspectiveTransform(np.asarray(points, np.float64).reshape(-1, 1, 2), np.linalg.inv(self.matrix)).reshape(-1, 2)
+        if self.lens_k:
+            # invert the division model r_u = r_d / (1 + k r_d^2) by bisection on the radius
+            half = self.image_width / 2
+            centre = np.array([half, self.meta['image_height'] / 2])
+            offset = pts - centre
+            r_u = np.hypot(*offset.T) / half
+            low = np.zeros_like(r_u)
+            high = r_u.copy() if self.lens_k < 0 else np.full_like(r_u, 1 / np.sqrt(self.lens_k) - 1e-9)
+            if self.lens_k < 0:
+                high = np.minimum(high, 1 / np.sqrt(-self.lens_k) - 1e-9)
+            for _ in range(50):
+                mid = (low + high) / 2
+                below = mid / (1 + self.lens_k * mid ** 2) < r_u
+                low, high = np.where(below, mid, low), np.where(below, high, mid)
+            ratio = np.divide(low, r_u, out=np.ones_like(r_u), where=r_u > 0)
+            pts = centre + offset * ratio[:, None]
+        return pts / self.scale
+
     def lens_reliable(self, points, radius=0.9):
         """False if a point lies so far out that the one-parameter lens model is unreliable there.
 
