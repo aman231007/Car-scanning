@@ -133,13 +133,45 @@ Für spätere Messungen braucht es ein Video mit bekannter Geschwindigkeit: Kame
    python calibrate.py --source verkehr.mp4 --out calib/x.json --camera --focal 1540 --height 1.6 --horizon 463
    ```
 
+   Weitwinkel- und Überwachungskameras biegen gerade Linien zum Rand hin (tonnenförmige Verzerrung). Dann `--lens-k` dazunehmen, typisch −0,3 bis −0,6 (Handy: 0). Der Wert stimmt, wenn gerade Fugen oder Bordsteine gerade werden und ein vorbeifahrendes Auto überall gleich lang gemessen wird:
+
+   ```powershell
+   python calibrate.py --source verkehr.mp4 --out calib/strasse.json --rect 3.0 6.0 --lens-k -0.4
+   ```
+
 2. Messen:
 
    ```powershell
    python main.py --source verkehr.mp4 --calib calib/strasse.json --output blitzer.mp4
    ```
 
-   Am Ende steht pro Fahrzeug die letzte gemessene Geschwindigkeit in der Konsole, im Video steht sie am Label. Bei Handyvideos ohne Stativ `--stabilize` dazunehmen.
+   Am Ende steht pro Fahrzeug der Median über die ganze Durchfahrt und die letzte gemessene Geschwindigkeit in der Konsole, im Video steht sie am Label. Bei Handyvideos ohne Stativ `--stabilize` dazunehmen.
+
+## Test mit fremden Videos: ForeSpeed (14.12.2026)
+
+[ForeSpeed](https://github.com/ampedsoftware/forespeed) (CC BY-NC 4.0): Überwachungskameras filmen einen Ford F-150, der quer mit 30 bis 31 mph (48 bis 50 km/h, laut Paper) vorbeifährt. Auf der Fahrbahn ist ein Rechteck von 256 × 144 Zoll (6,50 × 3,66 m) zwischen den Betonfugen ausgemessen. Kalibrierungen: `calib/forespeed/`.
+
+Der erste Lauf maß rund 30 % zu wenig. Ursachen und Umbau:
+
+- Der Bodenpunkt war die Pixelmitte der Box. Bei einem quer fahrenden Auto ist das wegen Perspektive und Objektiv nicht die Mitte des Autos. Jetzt werden die beiden unteren Ecken einzeln in Meter umgerechnet und gemittelt.
+- Starke Weitwinkel-Verzerrung: neue Option `--lens-k`. Der Wert wurde ohne die echten Geschwindigkeiten bestimmt, nur so, dass der Pickup überall im Bild gleich lang ist (dann stimmt auch der Radstand: 3,66 statt 3,68 m).
+- Boxen, die den Bildrand berühren (1,5 % der Breite), werden nicht gemessen.
+- Quer fahrende Autos sind oft nur eine Sekunde zu sehen: Die Bewegungserkennung entscheidet bei deutlicher Bewegung schon nach 0,3 s, und eine Messung braucht nur noch 4 Punkte über 0,3 s.
+
+Ergebnis (Median über die Durchfahrt; je Kamera 3 Durchfahrten aus Test 1):
+
+| Kamera | Durchfahrt | echt | vorher | jetzt | Abweichung jetzt |
+| --- | --- | --- | --- | --- | --- |
+| Kasa 1080p, 15 fps, `--lens-k -0.52` | 2 | 48,3 km/h | 33,6 | 42,0 | −13 % |
+| | 4 | 49,9 km/h | 41,1 | 46,8 | −6 % |
+| | 6 | 48,3 km/h | 32,4 | 38,2 | −21 % |
+| Lorex 4K, 7 fps, `--lens-k -0.40` | 2 | 48,3 km/h | – | 42,3 | −12 % |
+| | 4 | 49,9 km/h | 31,6 | 40,9 | −18 % |
+| | 6 | 48,3 km/h | 34,2 | 40,7 | −16 % |
+
+Im Schnitt −14 % statt −29 %, und jetzt bekommt jede Durchfahrt einen Wert. Der Rest liegt vermutlich am einfachen Ein-Parameter-Modell für das Objektiv und an den niedrigen Bildraten (der Pickup ist nur 0,5 bis 1 s ganz im Bild). Zum Vergleich ohne Kalibrierung: Die Zeit, bis das Hinterrad an der Stelle des Vorderrads ist (Radstand 3,68 m), ergibt bei Kasa-Durchfahrt 2 genau 45,7 km/h. Die echte Geschwindigkeit liegt also eher bei 46 als bei 48 km/h (das Paper gibt nur ganze mph an). Bei Durchfahrt 4 gab es zusätzlich kurz eine zweite Track-ID für denselben Pickup (38,3 km/h).
+
+Die eigenen iPhone-Videos ändern sich durch den Umbau nicht: 31,9 km/h (Tacho 33) und 50,7 km/h (Tacho 50) als letzter Wert, Median 31,8 und 49,1 km/h.
 
 ## Ergebnis der Testvideos (13.12.2026)
 

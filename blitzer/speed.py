@@ -1,14 +1,14 @@
 """Speed per tracked vehicle.
 
-- Ground point per vehicle = bottom centre of its box (in full-frame pixels),
-  mapped to metres with the calibration homography.
+- Ground point per vehicle = middle of the box's two bottom corners, each
+  mapped to metres with the calibration (main.ground_speeds).
 - History per track id over the last `window` seconds; speed is the slope of
   a straight-line fit of x and y against time, median-smoothed.
 - Time comes from frame number / fps for files (never processing time).
 - Points farther than `max_distance` metres are ignored: there one pixel is
   metres of road, so parked cars far away would get absurd speeds.
-- Nothing is reported before `min_samples` points, or (at low live frame
-  rates) before 4 points spanning half the window; below `standing` km/h a
+- Nothing is reported before `min_samples` points, or (at low frame
+  rates) before 4 points spanning 0.3 of the window; below `standing` km/h a
   vehicle counts as standing (0 km/h).
 """
 from collections import deque
@@ -37,7 +37,8 @@ class SpeedEstimator:
         while points and t - points[0][0] > self.window:
             points.popleft()
         span = points[-1][0] - points[0][0]
-        if len(points) < self.min_samples and (len(points) < 4 or span < self.window / 2):
+        # short passes (cross traffic at low frame rates) need at least 4 points over 0.3 of the window
+        if len(points) < self.min_samples and (len(points) < 4 or span < self.window * 0.3):
             return None
         data = np.array(points)
         times = data[:, 0] - data[0, 0]
