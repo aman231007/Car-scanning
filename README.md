@@ -56,10 +56,54 @@ python main.py --source verkehr.mp4 --output test.mp4 --headless --max-frames 60
 | `--clean` | aus | Titelbox, Live-Statusbox und Zonenrahmen ausblenden |
 | `--show-standing` | aus | auch stehende (parkende) Fahrzeuge umranden, sie bekommen trotzdem nie km/h |
 | `--show-points` | aus | zeigt, womit gemessen wird: Straßen-Raster entlang der Fahrlinie (aus der roten Spur aller fahrenden Autos; bei Dateien in einem 2. Durchgang, live laufend; nur Anzeige, ändert keine km/h), Reifen-Aufstandspunkte (gelb), Bodenpunkt in Metern (rot), Spur der letzten Sekunden und die Gerade durch die Bodenpunkte im Messfenster (m/s und km/h; das große km/h-Schild ist der Median der letzten 5 solcher Werte); nicht gemessene Autos grau mit Grund (Bildrand, Objektiv-Rand, doppelt) |
+| `--report` | keins | JSON mit km/h, Zeitpunkt und Box jedes gemessenen fahrenden Autos (nur Dateien, nutzt die Web-API) |
 | `--calib` | keins | Kalibrierung (JSON von `calibrate.py`), schaltet km/h ein |
 | `--stabilize` | aus | Verwacklung herausrechnen (Handyvideo ohne Stativ) |
 | `--speed-window` | 1.0 | Sekunden Verlauf pro Geschwindigkeitswert |
 | `--max-distance` | 30 | nur bis zu so vielen Metern vor der Kamera messen |
+
+## Web-API (für die Lovable-Oberfläche)
+
+`api/server.py` ist ein kleiner Server (FastAPI), über den eine Web-Oberfläche Videos hochlädt und das Ergebnis abholt. Er ruft intern genau `main.py` auf (Dateimodus, `--clean`, Breite 1080, `--report`), misst also wie die Kommandozeile. Videos werden nacheinander ausgewertet (eins nach dem anderen, die CPU ist sonst überlastet). Alles liegt in `api_data/jobs/<id>/`, der Verlauf bleibt nach einem Neustart erhalten.
+
+Starten (im Projektordner, mit aktivierter `.venv` und `pip install -r requirements.txt`):
+
+```powershell
+python -m api.server
+```
+
+Dann läuft er auf `http://127.0.0.1:8000`, die interaktive Doku zum Ausprobieren ist unter `http://127.0.0.1:8000/docs`. Umgebungsvariablen: `PORT` (8000), `HOST` (127.0.0.1), `PUBLIC_URL` (Adresse, unter der das Frontend den Server erreicht; sonst aus der Anfrage), `BLITZER_DATA` (Datenordner), `BLITZER_MAX_MB` (500), `BLITZER_CORS_ORIGINS` (weitere erlaubte Frontend-Adressen, mit Komma).
+
+| Endpunkt | Antwort |
+| --- | --- |
+| `POST /api/jobs` (multipart: `video`, `limit`, `show_points`, `show_standing`, optional `camera_height`, `calib`, `stabilize`) | `{ id }` |
+| `GET /api/jobs/{id}` | `{ status: queued/running/done/error, progress: 0-100, step, eta_s, error, message, position }` |
+| `GET /api/jobs/{id}/result` | `{ video_url, cars: [{ id, kmh, t_s, snapshot_url, over_limit, kmh_last, kmh_max }], stats, limit, message }` |
+| `GET /api/jobs` | Verlauf: `[{ id, status, filename, created_at, cars_count, max_kmh, over_limit, thumbnail_url }]` |
+| `DELETE /api/jobs/{id}` | löscht die Auswertung (bricht sie ab, falls sie läuft) |
+| `GET /api/calibrations` | Namen für `calib` (Dateien in `calib/`) |
+| `GET /files/{id}/result.mp4`, `.../snapshots/car_1.jpg`, `.../thumb.jpg` | Ergebnisvideo (H.264, mit Spulen) und Blitzerfotos |
+
+- `kmh` ist der Wert über die ganze Durchfahrt (`pass`), `t_s` der Zeitpunkt des Blitzerfotos (Auto am größten im Bild). Das Foto ist ein Ausschnitt aus dem Ergebnisvideo mit dem km/h-Schild.
+- Kein fahrendes Auto: `status` ist `done`, `cars` leer und `message` = „Kein fahrendes Auto gefunden“. Fehler (kaputtes Video usw.) stehen in `error` auf Deutsch.
+- Kalibrierung: Ohne `calib` schätzt der Server sie aus dem Kameramodell (iPhone-Hauptkamera, Horizont bei 43 % der Bildhöhe) und der Kamerahöhe `camera_height` (Standard 1,6 m). Das passt nur zu Handyvideos ungefähr in Augenhöhe Richtung Straße; genauer ist eine eigene Kalibrierung mit `calibrate.py` in `calib/`, die man dann per `calib` auswählt.
+- `stabilize` ist standardmäßig an (Handy aus der Hand). Mit Stativ `stabilize=false` schicken, das ist schneller.
+- CORS erlaubt `*.lovable.app`, `*.lovableproject.com`, `*.lovable.dev` und `localhost`.
+
+Getestet (4 CPU-Kerne, OpenVINO): IMG_7861 mit `calib=IMG_7861` 33,1 km/h (Tacho 33) in 78 s, IMG_7862 nur mit `camera_height=1.59` ohne Kalibrierdatei 49,1 km/h (Tacho 50) in 91 s.
+
+### Mit Lovable verbinden
+
+Lovable läuft im Internet, der Server auf deinem PC. Dazwischen braucht es einen Tunnel mit https-Adresse, am einfachsten Cloudflare (kostenlos, ohne Konto):
+
+```powershell
+winget install Cloudflare.cloudflared
+python -m api.server
+# in einem zweiten Fenster:
+cloudflared tunnel --url http://localhost:8000
+```
+
+`cloudflared` zeigt eine Adresse wie `https://irgendwas.trycloudflare.com`. Die trägst du in Lovable als `VITE_API_URL` ein (ohne `/` am Ende). Die Adresse ändert sich bei jedem Start von `cloudflared`; eine feste bekommt man mit einem Cloudflare-Konto und eigenem Tunnel. Cloudflare nimmt Uploads bis etwa 100 MB an, für größere Videos den Server direkt ins Netz stellen (z. B. ein Rechner mit öffentlicher Adresse). Der PC muss während der Auswertung laufen.
 
 ## Aufbau
 
@@ -76,6 +120,7 @@ python main.py --source verkehr.mp4 --output test.mp4 --headless --max-frames 60
 | `blitzer/speed.py` | Geschwindigkeit pro Fahrzeug: live aus 1 s Verlauf, am Ende über die ganze Durchfahrt; ID-Wechsel werden zusammengeführt |
 | `blitzer/motion.py` | `MotionGate`: fährt das Fahrzeug oder steht es (Verwacklung herausgerechnet) |
 | `blitzer/stabilize.py` | Verwacklung ausgleichen (ORB-Merkmale, Fahrzeuge ausgeblendet) |
+| `api/server.py` | Web-API für die Oberfläche: Upload, Warteschlange, Fortschritt, Ergebnis, Blitzerfotos, Verlauf |
 | `blitzer/violations.py` | Limit, Blitzerfoto, CSV (Phase 5, noch leer) |
 
 ## Nur fahrende Fahrzeuge
