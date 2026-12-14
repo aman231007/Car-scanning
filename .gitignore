@@ -14,3 +14,6 @@ models/*.pt
 *.mkv
 # Kleines Beispielergebnis trotzdem behalten
 !test_ergebnis.mp4
+
+# OpenVINO-Export (wird beim ersten Start auf der CPU automatisch erzeugt)
+models/*_openvino_model/

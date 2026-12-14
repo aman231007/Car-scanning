@@ -48,6 +48,7 @@ python main.py --source verkehr.mp4 --output test.mp4 --headless --max-frames 60
 | `--zone` | ganzes Bild | Messzone als Bildanteile `X1 Y1 X2 Y2`, z. B. `0 0.4 1 1`; nur dieser Ausschnitt geht an YOLO |
 | `--model` | Datei: `yolo11m-seg.pt`, live: `yolo11n.pt` | YOLO-Gewichte (aus `models/`, sonst automatischer Download) |
 | `--device` | auto | `auto` (NVIDIA, dann Apple, dann CPU), `cpu`, `mps` oder CUDA-Index wie `0` |
+| `--backend` | auto | `auto` nimmt auf der CPU OpenVINO (gleiches Modell, etwa 4-mal schneller; der Export entsteht beim ersten Start in `models/`), auf der GPU PyTorch; `torch` oder `openvino` erzwingen es |
 | `--half` | aus | FP16 auf der GPU, schneller auf NVIDIA |
 | `--imgsz` | Datei: 960, live: 640 | Bildgröße für YOLO |
 | `--max-frames` | 0 | nur so viele Frames, 0 = ganzes Video |
@@ -101,16 +102,11 @@ Schneller machen, der Reihe nach:
 1. GPU: `--device auto` nimmt sie automatisch. Mit NVIDIA zusätzlich `--half`. Dafür muss PyTorch mit CUDA installiert sein (`pip install torch --index-url https://download.pytorch.org/whl/cu124`), sonst läuft alles auf der CPU.
 2. Messzone: `--zone 0 0.35 1 1` gibt nur den unteren Teil an YOLO, der Himmel kostet dann keine Rechenzeit.
 3. Kleinere Bildgröße: `--imgsz 480` (weiter entfernte Autos werden schlechter erkannt).
-4. Ohne GPU: Modell nach OpenVINO exportieren (Intel-CPUs) und das Exportverzeichnis als Modell angeben:
+4. Ohne GPU läuft das Modell automatisch über OpenVINO (`--backend auto`, braucht `pip install openvino`). Beim ersten Start wird das Modell einmalig exportiert (`models/<name>_openvino_model/`), danach geht es direkt los. Für NVIDIA ist TensorRT (`yolo export ... format=engine`) das Gegenstück, auf dem Mac `format=coreml`.
 
-   ```powershell
-   yolo export model=models/yolo11n.pt format=openvino imgsz=640
-   python main.py --source 0 --model models/yolo11n_openvino_model --calib calib/strasse.json
-   ```
+Gemessen auf einem Cloud-Rechner mit 4 CPU-Kernen ohne GPU (Testvideos als Live-Quelle, `--width 1080`): mit PyTorch 14 bis 16 FPS mit ganzem Bild, 22 FPS mit `--zone 0 0.4 1 1`, mit `--stabilize` nur 6 bis 8 FPS. Mit OpenVINO (Standard auf der CPU) 24 FPS mit ganzem Bild und 9 FPS mit `--stabilize`; dann bremst der Verwacklungsausgleich, mit Stativ fällt er weg. Die km/h stimmen trotzdem, weil jedes Bild seinen echten Zeitstempel hat: live 32,0 km/h (Tacho 33) und 50,6 km/h (Tacho 50). Eine NVIDIA-GPU schafft 30 FPS ohne Mühe.
 
-   Für NVIDIA ist `format=engine` (TensorRT) das Gegenstück, auf dem Mac `format=coreml`.
-
-Gemessen auf einem Cloud-Rechner mit 4 CPU-Kernen ohne GPU (Testvideos als Live-Quelle, `--width 1080`): 14 FPS mit ganzem Bild, 22 FPS mit `--zone 0 0.4 1 1`, mit `--stabilize` nur 6 bis 8 FPS. Die km/h stimmen trotzdem, weil jedes Bild seinen echten Zeitstempel hat: live 32,0 km/h (Tacho 33) und 50,6 km/h (Tacho 50). Eine NVIDIA-GPU schafft 30 FPS ohne Mühe.
+Videodateien (yolo11m-seg, 960 px, `--stabilize`) auf denselben 4 CPU-Kernen: mit PyTorch etwa 0,7 bis 0,9 s pro Bild, mit OpenVINO etwa 0,2 s. Beide Testvideos (774 Bilder) brauchen so knapp 3 statt rund 10 Minuten. Der Verwacklungsausgleich läuft dabei in einem zweiten Thread parallel zur Erkennung des nächsten Bildes. Die km/h ändern sich dadurch nicht (OpenVINO gegen PyTorch höchstens 0,2 km/h Rechenrauschen: 33,1 statt 33,3 und 52,1 statt 52,0).
 
 Für die km/h nimmt der Blitzer die ungefilterte YOLO-Box, nicht die Box aus dem Kalman-Filter von ByteTrack. Der Filter rechnet mit festen Zeitschritten und hinkt bei verworfenen Bildern hinter schnellen Autos her (live kamen so 75 statt 50 km/h heraus).
 
