@@ -17,3 +17,6 @@ models/*.pt
 
 # OpenVINO-Export (wird beim ersten Start auf der CPU automatisch erzeugt)
 models/*_openvino_model/
+
+# Daten der Web-API (hochgeladene Videos, Ergebnisse)
+api_data/
