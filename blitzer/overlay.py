@@ -92,7 +92,9 @@ POINT_FONT = cv2.FONT_HERSHEY_SIMPLEX
 def _text(out, text, org, color, scale=0.5, thick=1):
     """Small label with a dark outline so it stays readable on any background."""
     x, y = int(org[0]), int(org[1])
-    cv2.putText(out, text, (x, y), POINT_FONT, scale, (15, 15, 15), thick + 3, cv2.LINE_AA)
+    # outline by shifted copies: with OpenCV 5 a thicker stroke also widens the letter spacing
+    for dx, dy in ((-2, 0), (2, 0), (0, -2), (0, 2), (-1, -1), (1, 1), (-1, 1), (1, -1)):
+        cv2.putText(out, text, (x + dx, y + dy), POINT_FONT, scale, (15, 15, 15), thick, cv2.LINE_AA)
     cv2.putText(out, text, (x, y), POINT_FONT, scale, color, thick, cv2.LINE_AA)
 
 
@@ -183,12 +185,99 @@ def draw_points(out, notes, trails, t, estimator, moving=None, window=1.0, keep=
             cv2.line(out, tuple(np.rint(p0).astype(int)), tuple(np.rint(p1).astype(int)), color, 2 if recent else 1, cv2.LINE_AA)
             cv2.circle(out, tuple(np.rint(p1).astype(int)), 2 if recent else 1, color, -1, cv2.LINE_AA)
         inside = [entry for entry in trail if t - entry[0] <= window]
-        if len(inside) >= 2:
-            span = inside[-1][0] - inside[0][0]
-            distance = np.hypot(*(inside[-1][2] - inside[0][2]))
+        if len(inside) >= 4:
+            times = np.array([entry[0] for entry in inside])
+            span = times[-1] - times[0]
             if span > 0.2:
+                # same idea as the speed estimate: a straight line through the ground points of the window
+                world = np.array([entry[2] for entry in inside])
+                vx, vy = (np.polyfit(times - times[-1], world[:, k], 1)[0] for k in (0, 1))
                 start = inside[0][1]
                 cv2.circle(out, tuple(np.rint(start).astype(int)), radius, (40, 40, 255), 2, cv2.LINE_AA)
-                text = f'{distance:.1f} m in {span:.2f} s = {distance / span * 3.6:.0f} km/h'
+                text = f'Gerade durch {len(inside)} Punkte in {span:.1f} s: {np.hypot(vx, vy):.1f} m/s = {np.hypot(vx, vy) * 3.6:.0f} km/h'
                 _text(out, text, trail[-1][1] + [radius + 4, 56 * scale], (255, 255, 255), 0.55 * scale, 1)
+    return out
+
+
+def road_axis(points, min_length=3.0):
+    """Driving line from the ground points of moving vehicles (metres).
+
+    Main direction by PCA; None until the trail is at least `min_length` long.
+    """
+    points = np.asarray(points, np.float64).reshape(-1, 2)
+    if len(points) < 5:
+        return None
+    origin = points.mean(0)
+    _, _, vt = np.linalg.svd(points - origin, full_matrices=False)
+    direction = vt[0]
+    normal = np.array([-direction[1], direction[0]])
+    along = (points - origin) @ direction
+    across = (points - origin) @ normal
+    if along.max() - along.min() < min_length:
+        return None
+    # the driving line may curve: lateral offset as a smooth polynomial of the position along it
+    degree = 2 if len(points) >= 8 else 1
+    keep = np.ones(len(points), bool)
+    for _ in range(2):
+        coeffs = np.polyfit(along[keep], across[keep], degree)
+        residual = across - np.polyval(coeffs, along)
+        spread = 1.4826 * np.median(np.abs(residual[keep] - np.median(residual[keep]))) + 0.05
+        if (np.abs(residual) < 3 * spread).sum() < degree + 3:
+            break
+        keep = np.abs(residual) < 3 * spread
+    return dict(origin=origin, direction=direction, curve=coeffs, near=float(along.min()), far=float(along.max()))
+
+
+def _road_line(calib, road, s0, s1, v0, v1, shake, steps=40):
+    """Line on the road from (s0, v0) to (s1, v1): s along the driving line, v sideways from it -> image polyline."""
+    d = road['direction']
+    n = np.array([-d[1], d[0]])
+    curve = road.get('curve', np.zeros(1))
+    slope = np.polyder(curve) if len(curve) > 1 else np.zeros(1)
+    s = np.linspace(s0, s1, steps)[:, None]
+    v = np.linspace(v0, v1, steps)[:, None]
+    centre = road['origin'] + s * d + np.polyval(curve, s) * n
+    tangent = d + np.polyval(slope, s) * n
+    tangent /= np.linalg.norm(tangent, axis=1, keepdims=True)
+    side = np.stack([-tangent[:, 1], tangent[:, 0]], axis=1)
+    pixels = calib.to_image(centre + v * side)
+    if shake is not None:
+        pixels = cv2.perspectiveTransform(pixels.reshape(-1, 1, 2), np.linalg.inv(shake)).reshape(-1, 2)
+    return np.rint(pixels).astype(np.int32)
+
+
+def draw_road_grid(out, calib, road, shake=None, half_width=3.0):
+    """Grid lying on the road around the driving line (the red trail), not around the camera axis.
+
+    Purely a display aid: turning the grid on the road plane changes no distance,
+    so the km/h are the same.
+    """
+    scale = max(out.shape[1] / 1920, 0.7)
+    s0, s1 = road['near'] - 1.0, road['far'] + 1.0
+    step = 1.0 if s1 - s0 <= 15 else 2.0
+    grid = out.copy()
+    for v in np.arange(-half_width, half_width + 1e-6, 1.0):
+        cv2.polylines(grid, [_road_line(calib, road, s0, s1, v, v, shake)], False, (0, 200, 255), 1, cv2.LINE_AA)
+    for s in np.arange(np.ceil(s0 / step) * step, s1 + 1e-6, step):
+        cv2.polylines(grid, [_road_line(calib, road, s, s, -half_width, half_width, shake)], False, (0, 200, 255), 1, cv2.LINE_AA)
+    cv2.addWeighted(grid, 0.5, out, 0.5, 0, out)
+    for v in (-half_width, half_width):
+        cv2.polylines(out, [_road_line(calib, road, s0, s1, v, v, shake)], False, (0, 200, 255), 2, cv2.LINE_AA)
+    cv2.polylines(out, [_road_line(calib, road, s0, s1, 0, 0, shake)], False, (0, 120, 255), 2, cv2.LINE_AA)
+    label = f'Raster entlang der Fahrlinie (orange, geglaettete Kurve der Spur), Gitter {step:.0f} m, +-{half_width:.0f} m'
+    if calib.meta.get('method') == 'camera':
+        angle = np.degrees(np.arctan2(abs(road['direction'][0]), abs(road['direction'][1])))
+        label += f', {angle:.0f} Grad schraeg zur Kamera'
+    _text(out, label, (14, out.shape[0] - 18), (0, 220, 255), 0.8 * scale, 2)
+    return out
+
+
+def grid_under(out, overlay_mask, calib, road, shake=None):
+    """Road grid only where nothing else is drawn, so cars, points and labels stay on top."""
+    if road is None:
+        return out
+    grid = out.copy()
+    draw_road_grid(grid, calib, road, shake)
+    keep = ~overlay_mask
+    out[keep] = grid[keep]
     return out

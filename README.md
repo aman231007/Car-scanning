@@ -55,7 +55,7 @@ python main.py --source verkehr.mp4 --output test.mp4 --headless --max-frames 60
 | `--decoder` | auto | `ffmpeg` erzwingt FFmpeg statt OpenCV |
 | `--clean` | aus | Titelbox, Live-Statusbox und Zonenrahmen ausblenden |
 | `--show-standing` | aus | auch stehende (parkende) Fahrzeuge umranden, sie bekommen trotzdem nie km/h |
-| `--show-points` | aus | zeigt, womit gemessen wird: Kalibrier-Fläche mit 1-m-Gitter, Reifen-Aufstandspunkte (gelb), Bodenpunkt in Metern (rot), Spur der letzten Sekunden und „Strecke in Zeit = km/h“ über das Messfenster; nicht gemessene Autos grau mit Grund (Bildrand, Objektiv-Rand, doppelt) |
+| `--show-points` | aus | zeigt, womit gemessen wird: Straßen-Raster entlang der Fahrlinie (aus der roten Spur aller fahrenden Autos; bei Dateien in einem 2. Durchgang, live laufend; nur Anzeige, ändert keine km/h), Reifen-Aufstandspunkte (gelb), Bodenpunkt in Metern (rot), Spur der letzten Sekunden und die Gerade durch die Bodenpunkte im Messfenster (m/s und km/h; das große km/h-Schild ist der Median der letzten 5 solcher Werte); nicht gemessene Autos grau mit Grund (Bildrand, Objektiv-Rand, doppelt) |
 | `--calib` | keins | Kalibrierung (JSON von `calibrate.py`), schaltet km/h ein |
 | `--stabilize` | aus | Verwacklung herausrechnen (Handyvideo ohne Stativ) |
 | `--speed-window` | 1.0 | Sekunden Verlauf pro Geschwindigkeitswert |
