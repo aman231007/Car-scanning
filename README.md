@@ -53,6 +53,7 @@ python main.py --source verkehr.mp4 --output test.mp4 --headless --max-frames 60
 | `--max-frames` | 0 | nur so viele Frames, 0 = ganzes Video |
 | `--decoder` | auto | `ffmpeg` erzwingt FFmpeg statt OpenCV |
 | `--clean` | aus | Titelbox, Live-Statusbox und Zonenrahmen ausblenden |
+| `--show-standing` | aus | auch stehende (parkende) Fahrzeuge umranden, sie bekommen trotzdem nie km/h |
 | `--calib` | keins | Kalibrierung (JSON von `calibrate.py`), schaltet km/h ein |
 | `--stabilize` | aus | Verwacklung herausrechnen (Handyvideo ohne Stativ) |
 | `--speed-window` | 1.0 | Sekunden Verlauf pro Geschwindigkeitswert |
@@ -69,8 +70,13 @@ python main.py --source verkehr.mp4 --output test.mp4 --headless --max-frames 60
 | `calibrate.py` | erstellt eine Kalibrierung: Rechteck anklicken oder Kameramodell |
 | `blitzer/calibration.py` | Homographie Pixel → Meter auf der Fahrbahn |
 | `blitzer/speed.py` | Geschwindigkeit pro Track aus 1 s Verlauf (Gerade durch Weg über Zeit) |
+| `blitzer/motion.py` | `MotionGate`: fährt das Fahrzeug oder steht es (Verwacklung herausgerechnet) |
 | `blitzer/stabilize.py` | Verwacklung ausgleichen (ORB-Merkmale, Fahrzeuge ausgeblendet) |
 | `blitzer/violations.py` | Limit, Blitzerfoto, CSV (Phase 5, noch leer) |
+
+## Nur fahrende Fahrzeuge
+
+Stehende Autos werden weiter erkannt und verfolgt, im Video aber nicht umrandet und ohne km/h. Ob ein Fahrzeug fährt, entscheidet `blitzer/motion.py` im Bild, unabhängig von der Kalibrierung: Die Kamerabewegung wird per Phasenkorrelation (etwa 1 ms pro Bild) herausgerechnet, dann zählt, wie weit sich die Box in einer Sekunde verschiebt oder wächst, gemessen an ihrer Höhe. Ab 0,25 Boxhöhen pro Sekunde gilt das Fahrzeug als fahrend, erst nach einer Sekunde unter 0,10 wieder als stehend. Wird eine Box von einem näheren Fahrzeug verdeckt, behält sie ihren Zustand. Vorher bekam ein geparkter Transporter in 30 m Entfernung durch das Wackeln der Hand 4 bis 8 km/h.
 
 ## Live-Betrieb
 

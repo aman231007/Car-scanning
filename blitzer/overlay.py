@@ -9,8 +9,12 @@ import numpy as np
 COLORS = [(255, 190, 40), (70, 235, 100), (190, 65, 255), (40, 195, 255), (255, 100, 160), (220, 240, 45)]
 
 
-def render(frame, result, offset=(0, 0), speeds=None):
-    """Draw detections; offset = (x, y) of the detection crop in the frame."""
+def render(frame, result, offset=(0, 0), speeds=None, moving=None):
+    """Draw detections; offset = (x, y) of the detection crop in the frame.
+
+    With `moving` (track id -> bool) only moving vehicles are drawn; standing
+    ones stay tracked but get no outline.
+    """
     out = frame.copy()
     if result is None:
         return out
@@ -19,6 +23,8 @@ def render(frame, result, offset=(0, 0), speeds=None):
     polygons = result.masks.xy if result.masks is not None else []
     for i, box in enumerate(boxes):
         identity = int(box.id.item()) if box.id is not None else i + 1
+        if moving is not None and not moving.get(identity, False):
+            continue
         color = COLORS[(identity - 1) % len(COLORS)]
         if i < len(polygons):
             poly = np.rint(polygons[i] + [x_offset, y_offset]).astype(np.int32)

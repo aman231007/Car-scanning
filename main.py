@@ -18,6 +18,7 @@ import cv2
 import numpy as np
 from blitzer.calibration import Calibration
 from blitzer.camera import LiveSource, is_camera, parse_source
+from blitzer.motion import MotionGate
 from blitzer.overlay import draw_live_status, draw_title, draw_zone, render
 from blitzer.speed import SpeedEstimator
 from blitzer.stabilize import Stabilizer
@@ -69,17 +70,30 @@ def ground_speeds(result, offset, frame, t, calib, stabilizer, estimator):
     estimator.prune(t)
     return speeds
 
+def moving_tracks(result, offset, frame, t, gate):
+    """Track id -> True while the vehicle moves (parked cars stay tracked but hidden)."""
+    if result is None or result.boxes.id is None:
+        return gate.update(frame, t, [], [])
+    measured = getattr(result, 'measured_xyxy', None)
+    boxes = (result.boxes.xyxy.cpu().numpy() if measured is None else measured) + [*offset, *offset]
+    return gate.update(frame, t, result.boxes.id.int().cpu().tolist(), boxes)
+
+def visible_speeds(speeds, moving):
+    """km/h only for moving vehicles: a parked car never gets a speed."""
+    return {identity: value for identity, value in speeds.items() if moving.get(identity)}
+
 def zone_edges(offset, result):
     """Frame-pixel rectangle that was given to the detector."""
     height, width = result.orig_shape
     return offset[0], offset[1], offset[0] + width, offset[1] + height
 
-def print_summary(estimator, start=0.0):
-    if not estimator.summary:
-        print('No speeds measured (no track lived long enough).')
+def print_summary(estimator, start=0.0, moved=None):
+    entries = {k: v for k, v in estimator.summary.items() if moved is None or k in moved}
+    if not entries:
+        print('No speeds measured (no moving vehicle lived long enough).')
         return
-    print('Speed per vehicle (last = shortly before leaving the image):')
-    for identity, entry in sorted(estimator.summary.items()):
+    print('Speed per moving vehicle (last = shortly before leaving the image):')
+    for identity, entry in sorted(entries.items()):
         print(f"  #{identity}: last {entry['last']:5.1f} km/h at {entry['last_time'] - start:5.2f} s "
               f"(max {entry['max']:5.1f} km/h, {entry['distance']:4.1f} m away)")
 
@@ -87,7 +101,7 @@ def prepared_preview(args):
     """Render in a cancellable process; keep all GUI calls on the main thread."""
     source = Path(args.source).resolve()
     model = Path(args.model)
-    signature = dict(source=str(source), size=source.stat().st_size, mtime=source.stat().st_mtime_ns, width=args.width, road_top=args.road_top, model=str(model.resolve()), model_mtime=model.stat().st_mtime_ns if model.exists() else None, device=args.device, imgsz=args.imgsz, clean=args.clean, max_frames=args.max_frames, decoder=args.decoder, calib=calib_signature(args.calib), stabilize=args.stabilize, speed_window=args.speed_window, max_distance=args.max_distance, zone=args.zone, half=args.half, code=source_fingerprint())
+    signature = dict(source=str(source), size=source.stat().st_size, mtime=source.stat().st_mtime_ns, width=args.width, road_top=args.road_top, model=str(model.resolve()), model_mtime=model.stat().st_mtime_ns if model.exists() else None, device=args.device, imgsz=args.imgsz, clean=args.clean, max_frames=args.max_frames, decoder=args.decoder, calib=calib_signature(args.calib), stabilize=args.stabilize, speed_window=args.speed_window, max_distance=args.max_distance, zone=args.zone, half=args.half, show_standing=args.show_standing, code=source_fingerprint())
     digest = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()[:20]
     cache = ROOT / '.cache' / 'previews'
     cache.mkdir(parents=True, exist_ok=True)
@@ -110,6 +124,8 @@ def prepared_preview(args):
                     command += ['--calib', str(Path(args.calib).resolve()), '--speed-window', str(args.speed_window), '--max-distance', str(args.max_distance)]
                 if args.stabilize:
                     command.append('--stabilize')
+                if args.show_standing:
+                    command.append('--show-standing')
                 with (Path(temporary) / 'worker.log').open('w+') as log:
                     worker = subprocess.Popen(command, stdout=log, stderr=log)
                     try:
@@ -241,6 +257,8 @@ def run_live(args):
     calib = Calibration.load(args.calib) if args.calib else None
     estimator = SpeedEstimator(window=args.speed_window, max_distance=args.max_distance)
     stabilizer = Stabilizer() if args.stabilize else None
+    gate = MotionGate()
+    moved = set()
     writer = FrameWriter(args.output, source.fps, preset='veryfast') if args.output else None
     count = 0
     start = None
@@ -262,7 +280,9 @@ def run_live(args):
             zone = zone_rect(frame, args)
             result, offset = detect(frame, zone)
             speeds = ground_speeds(result, offset, frame, t, calib, stabilizer, estimator) if calib is not None else {}
-            out = render(frame, result, offset, speeds)
+            moving = moving_tracks(result, offset, frame, t, gate)
+            moved.update(k for k, v in moving.items() if v)
+            out = render(frame, result, offset, visible_speeds(speeds, moving), None if args.show_standing else moving)
             now = time.monotonic()
             if last is not None:
                 # exponential averages keep the display calm
@@ -302,7 +322,7 @@ def run_live(args):
             cv2.destroyAllWindows()
     print(f'Processed {count} frames, {rate:.1f} FPS at the end' + (f' -> {args.output}' if writer and writer.frames else ''))
     if calib is not None:
-        print_summary(estimator, start or 0.0)
+        print_summary(estimator, start or 0.0, moved)
 
 def check_aspect(calib, frame):
     """A calibration only fits frames with the aspect ratio it was made on."""
@@ -323,6 +343,8 @@ def run_file(args):
     calib = Calibration.load(args.calib) if args.calib else None
     estimator = SpeedEstimator(window=args.speed_window, max_distance=args.max_distance)
     stabilizer = Stabilizer() if args.stabilize else None
+    gate = MotionGate()
+    moved = set()
     try:
         detect = Detector(args)
         with tempfile.TemporaryDirectory() as tmp:
@@ -342,7 +364,9 @@ def run_file(args):
                     if calib.image_width != frame.shape[1]:
                         calib = calib.scaled_to(frame.shape[1])
                     speeds = ground_speeds(result, offset, frame, count / fps, calib, stabilizer, estimator)
-                out = render(frame, result, offset, speeds)
+                moving = moving_tracks(result, offset, frame, count / fps, gate)
+                moved.update(k for k, v in moving.items() if v)
+                out = render(frame, result, offset, visible_speeds(speeds, moving), None if args.show_standing else moving)
                 if not args.clean:
                     draw_title(out)
                     draw_zone(out, zone)
@@ -368,7 +392,7 @@ def run_file(args):
                 subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-v', 'error', '-n', '-i', str(silent), '-i', args.source, '-map', '0:v:0', '-map', '1:a:0?', '-c:v', 'copy', '-c:a', 'aac', '-t', str(count / fps), '-movflags', '+faststart', str(args.output)], check=True)
             print(f'Processed {count} frames at {fps:.3f} FPS' + (f' -> {args.output}' if args.output else ''))
             if calib is not None:
-                print_summary(estimator)
+                print_summary(estimator, moved=moved)
     finally:
         cap.release()
         if writer is not None:
@@ -399,6 +423,7 @@ def main():
     parser.add_argument('--imgsz', type=int, help='YOLO input size (default: 960 for files, 640 live)')
     parser.add_argument('--max-frames', type=int, default=0, help='0 processes the entire clip')
     parser.add_argument('--clean', action='store_true', help='Hide title, status box and zone outline')
+    parser.add_argument('--show-standing', action='store_true', help='Also outline standing (parked) vehicles; they never get a km/h')
     parser.add_argument('--calib', help='Calibration JSON from calibrate.py; enables km/h')
     parser.add_argument('--stabilize', action='store_true', help='Compensate camera shake (hand-held videos)')
     parser.add_argument('--speed-window', type=float, default=1.0, help='Seconds of track history per speed estimate')
