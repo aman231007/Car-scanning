@@ -20,7 +20,7 @@ from blitzer.calibration import Calibration
 from blitzer.camera import LiveSource, is_camera, parse_source
 from blitzer.ground import contact_points
 from blitzer.motion import MotionGate
-from blitzer.overlay import draw_calibration, draw_live_status, draw_points, draw_title, draw_zone, render
+from blitzer.overlay import draw_live_status, draw_points, draw_title, draw_zone, grid_under, render, road_axis
 from blitzer.speed import SpeedEstimator
 from blitzer.stabilize import Stabilizer
 from blitzer.video import FrameWriter, VideoReader
@@ -93,6 +93,33 @@ def ground_speeds(result, offset, frame, t, calib, stabilizer, estimator, margin
     speeds = {identity: estimator.current(identity) for identity in ids}
     estimator.prune(t)
     return speeds
+
+def road_samples(notes, moving):
+    """Ground points (m) of moving, measured vehicles: they trace the driving line."""
+    return [note['world'] for note in notes if note.get('world') is not None and moving.get(note['id'])]
+
+def add_road_grid(video, folder, calib, road, shakes, fps):
+    """Second pass: lay the road grid under the drawn overlay of every frame."""
+    if road is None:
+        print('No driving line found (no moving vehicle measured over 3 m): video without road grid')
+        return video
+    reader = cv2.VideoCapture(str(video))
+    result = folder / 'grid.mp4'
+    writer = FrameWriter(result, fps)
+    try:
+        with (folder / 'masks.bin').open('rb') as masks:
+            for shake in shakes:
+                ok, frame = reader.read()
+                if not ok:
+                    break
+                size = frame.shape[0] * frame.shape[1]
+                mask = np.unpackbits(np.frombuffer(masks.read((size + 7) // 8), np.uint8))[:size].reshape(frame.shape[:2]).astype(bool)
+                writer.write(grid_under(frame, mask, calib, road, shake))
+        writer.close()
+    finally:
+        reader.release()
+        writer.kill()
+    return result
 
 def moving_tracks(result, offset, frame, t, gate):
     """Track id -> True while the vehicle moves (parked cars stay tracked but hidden)."""
@@ -287,6 +314,7 @@ def run_live(args):
     moved = set()
     debug = [] if args.show_points else None
     trails = {}
+    road_points = []
     writer = FrameWriter(args.output, source.fps, preset='veryfast') if args.output else None
     count = 0
     start = None
@@ -312,9 +340,11 @@ def run_live(args):
             moved.update(estimator.canonical(k) for k, v in moving.items() if v)
             out = render(frame, result, offset, visible_speeds(speeds, moving), None if args.show_standing else moving)
             if debug is not None and calib is not None:
-                draw_calibration(out, calib)
                 draw_points(out, debug, trails, t, estimator, None if args.show_standing else moving, window=args.speed_window)
+                road_points.extend(road_samples(debug, moving))
                 debug.clear()
+                del road_points[:-3000]
+                grid_under(out, (out != frame).any(2), calib, road_axis(road_points), stabilizer.last if stabilizer else None)
             now = time.monotonic()
             if last is not None:
                 # exponential averages keep the display calm
@@ -387,12 +417,15 @@ def run_file(args):
     last_t = None
     debug = [] if args.show_points else None
     trails = {}
+    road_points = []
     try:
         detect = Detector(args)
         with tempfile.TemporaryDirectory() as tmp:
             silent = Path(tmp) / 'video.mp4'
             if args.output:
                 writer = FrameWriter(silent, fps)
+            masks = (Path(tmp) / 'masks.bin').open('wb') if debug is not None and args.output else None
+            shakes = []
             while True:
                 start = time.monotonic()
                 ok, frame = cap.read()
@@ -412,14 +445,18 @@ def run_file(args):
                 moved.update(estimator.canonical(k) for k, v in moving.items() if v)
                 out = render(frame, result, offset, visible_speeds(speeds, moving), None if args.show_standing else moving)
                 if debug is not None and calib is not None:
-                    draw_calibration(out, calib)
                     draw_points(out, debug, trails, t, estimator, None if args.show_standing else moving, window=args.speed_window)
+                    road_points.extend(road_samples(debug, moving))
                     debug.clear()
                 if not args.clean:
                     draw_title(out)
                     draw_zone(out, zone)
                 if writer is not None:
                     writer.write(out)
+                    if debug is not None and calib is not None:
+                        # the road grid follows in a second pass, once the whole trail is known
+                        masks.write(np.packbits((out != frame).any(2)).tobytes())
+                        shakes.append(stabilizer.last if stabilizer else None)
                 count += 1
                 if not args.headless:
                     scale = min(1, 960 / out.shape[0])
@@ -435,6 +472,9 @@ def run_file(args):
                 raise RuntimeError('Video contains no readable frames')
             if writer is not None:
                 writer.close()
+                if debug is not None and calib is not None:
+                    masks.close()
+                    silent = add_road_grid(silent, Path(tmp), calib, road_axis(road_points), shakes, fps)
                 import imageio_ffmpeg
                 args.output.parent.mkdir(parents=True, exist_ok=True)
                 subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-v', 'error', '-n', '-i', str(silent), '-i', args.source, '-map', '0:v:0', '-map', '1:a:0?', '-c:v', 'copy', '-c:a', 'aac', '-t', str(count / fps), '-movflags', '+faststart', str(args.output)], check=True)
