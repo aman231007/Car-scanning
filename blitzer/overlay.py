@@ -183,12 +183,15 @@ def draw_points(out, notes, trails, t, estimator, moving=None, window=1.0, keep=
             cv2.line(out, tuple(np.rint(p0).astype(int)), tuple(np.rint(p1).astype(int)), color, 2 if recent else 1, cv2.LINE_AA)
             cv2.circle(out, tuple(np.rint(p1).astype(int)), 2 if recent else 1, color, -1, cv2.LINE_AA)
         inside = [entry for entry in trail if t - entry[0] <= window]
-        if len(inside) >= 2:
-            span = inside[-1][0] - inside[0][0]
-            distance = np.hypot(*(inside[-1][2] - inside[0][2]))
+        if len(inside) >= 4:
+            times = np.array([entry[0] for entry in inside])
+            span = times[-1] - times[0]
             if span > 0.2:
+                # same idea as the speed estimate: a straight line through the ground points of the window
+                world = np.array([entry[2] for entry in inside])
+                vx, vy = (np.polyfit(times - times[-1], world[:, k], 1)[0] for k in (0, 1))
                 start = inside[0][1]
                 cv2.circle(out, tuple(np.rint(start).astype(int)), radius, (40, 40, 255), 2, cv2.LINE_AA)
-                text = f'{distance:.1f} m in {span:.2f} s = {distance / span * 3.6:.0f} km/h'
+                text = f'Gerade durch {len(inside)} Punkte in {span:.1f} s: {np.hypot(vx, vy):.1f} m/s = {np.hypot(vx, vy) * 3.6:.0f} km/h'
                 _text(out, text, trail[-1][1] + [radius + 4, 56 * scale], (255, 255, 255), 0.55 * scale, 1)
     return out
