@@ -210,19 +210,37 @@ def road_axis(points, min_length=3.0):
     origin = points.mean(0)
     _, _, vt = np.linalg.svd(points - origin, full_matrices=False)
     direction = vt[0]
+    normal = np.array([-direction[1], direction[0]])
     along = (points - origin) @ direction
+    across = (points - origin) @ normal
     if along.max() - along.min() < min_length:
         return None
-    return dict(origin=origin, direction=direction, near=float(along.min()), far=float(along.max()))
+    # the driving line may curve: lateral offset as a smooth polynomial of the position along it
+    degree = 2 if len(points) >= 8 else 1
+    keep = np.ones(len(points), bool)
+    for _ in range(2):
+        coeffs = np.polyfit(along[keep], across[keep], degree)
+        residual = across - np.polyval(coeffs, along)
+        spread = 1.4826 * np.median(np.abs(residual[keep] - np.median(residual[keep]))) + 0.05
+        if (np.abs(residual) < 3 * spread).sum() < degree + 3:
+            break
+        keep = np.abs(residual) < 3 * spread
+    return dict(origin=origin, direction=direction, curve=coeffs, near=float(along.min()), far=float(along.max()))
 
 
-def _road_line(calib, road, s0, s1, v0, v1, shake, steps=24):
-    """Line on the road from (s0, v0) to (s1, v1) in driving-line coordinates -> image polyline."""
+def _road_line(calib, road, s0, s1, v0, v1, shake, steps=40):
+    """Line on the road from (s0, v0) to (s1, v1): s along the driving line, v sideways from it -> image polyline."""
     d = road['direction']
     n = np.array([-d[1], d[0]])
+    curve = road.get('curve', np.zeros(1))
+    slope = np.polyder(curve) if len(curve) > 1 else np.zeros(1)
     s = np.linspace(s0, s1, steps)[:, None]
     v = np.linspace(v0, v1, steps)[:, None]
-    pixels = calib.to_image(road['origin'] + s * d + v * n)
+    centre = road['origin'] + s * d + np.polyval(curve, s) * n
+    tangent = d + np.polyval(slope, s) * n
+    tangent /= np.linalg.norm(tangent, axis=1, keepdims=True)
+    side = np.stack([-tangent[:, 1], tangent[:, 0]], axis=1)
+    pixels = calib.to_image(centre + v * side)
     if shake is not None:
         pixels = cv2.perspectiveTransform(pixels.reshape(-1, 1, 2), np.linalg.inv(shake)).reshape(-1, 2)
     return np.rint(pixels).astype(np.int32)
@@ -246,7 +264,7 @@ def draw_road_grid(out, calib, road, shake=None, half_width=3.0):
     for v in (-half_width, half_width):
         cv2.polylines(out, [_road_line(calib, road, s0, s1, v, v, shake)], False, (0, 200, 255), 2, cv2.LINE_AA)
     cv2.polylines(out, [_road_line(calib, road, s0, s1, 0, 0, shake)], False, (0, 120, 255), 2, cv2.LINE_AA)
-    label = f'Raster entlang der Fahrlinie (orange), Gitter {step:.0f} m, +-{half_width:.0f} m'
+    label = f'Raster entlang der Fahrlinie (orange, geglaettete Kurve der Spur), Gitter {step:.0f} m, +-{half_width:.0f} m'
     if calib.meta.get('method') == 'camera':
         angle = np.degrees(np.arctan2(abs(road['direction'][0]), abs(road['direction'][1])))
         label += f', {angle:.0f} Grad schraeg zur Kamera'
