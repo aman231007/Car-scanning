@@ -18,6 +18,7 @@ import cv2
 import numpy as np
 from blitzer.calibration import Calibration
 from blitzer.camera import LiveSource, is_camera, parse_source
+from blitzer.ground import contact_points
 from blitzer.motion import MotionGate
 from blitzer.overlay import draw_live_status, draw_title, draw_zone, render
 from blitzer.speed import SpeedEstimator
@@ -45,13 +46,13 @@ def source_fingerprint():
 def calib_signature(path):
     return Path(path).read_text(encoding='utf-8') if path else None
 
-def ground_speeds(result, offset, frame, t, calib, stabilizer, estimator, margin=0.015):
-    """Feed the ground point of every fully visible tracked box to the speed estimator.
+def ground_speeds(result, offset, frame, t, calib, stabilizer, estimator, margin=0.015, duplicate=2.0):
+    """Feed the ground point of every fully visible tracked vehicle to the speed estimator.
 
-    The ground point is the middle between the two bottom corners, taken in
-    metres (not in pixels): for a car passing sideways the pixel middle of the
-    box is not the middle of the car once perspective or lens distortion
-    stretch one end, which made such cars look up to 25 % slower.
+    Ground point = middle of the two tyre contact points (blitzer/ground.py),
+    each converted to metres first. Two boxes closer than `duplicate` metres
+    in the same frame are one vehicle detected twice (e.g. as car and truck):
+    only the larger box is measured.
     """
     boxes = np.zeros((0, 4))
     if result is not None and len(result.boxes):
@@ -62,19 +63,27 @@ def ground_speeds(result, offset, frame, t, calib, stabilizer, estimator, margin
     if result is None or result.boxes.id is None:
         return {}
     ids = result.boxes.id.int().cpu().tolist()
+    polygons = [p + offset for p in result.masks.xy] if getattr(result, 'masks', None) is not None else [None] * len(ids)
     zx1, zy1, zx2, zy2 = zone_edges(offset, result)
-    left = np.column_stack([boxes[:, 0], boxes[:, 3]])
-    right = np.column_stack([boxes[:, 2], boxes[:, 3]])
-    if shake is not None:
-        left, right = Stabilizer.apply(shake, left), Stabilizer.apply(shake, right)
-    world = (calib.to_world(left) + calib.to_world(right)) / 2
-    # boxes touching the image or zone border are cut off: their ground point is wrong
     edge = margin * frame.shape[1]
-    speeds = {}
-    for identity, box, point in zip(ids, boxes, world):
-        if box[0] > zx1 + edge and box[2] < zx2 - edge and box[3] < zy2 - edge:
-            estimator.update(identity, t, point)
-        speeds[identity] = estimator.current(identity)
+    fed = []
+    order = np.argsort(-(boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1]))
+    for i in order:
+        box = boxes[i]
+        # boxes touching the image or zone border are cut off: their ground point is wrong
+        if not (box[0] > zx1 + edge and box[2] < zx2 - edge and box[3] < zy2 - edge):
+            continue
+        contacts = contact_points(box, polygons[i])
+        if calib.lens_k and not calib.lens_reliable(contacts):
+            continue
+        if shake is not None:
+            contacts = Stabilizer.apply(shake, contacts)
+        point = calib.to_world(contacts).mean(axis=0)
+        if any(np.hypot(*(point - other)) < duplicate for other in fed):
+            continue
+        fed.append(point)
+        estimator.update(ids[i], t, point, (box[2] - box[0]) / max(box[3] - box[1], 1.0))
+    speeds = {identity: estimator.current(identity) for identity in ids}
     estimator.prune(t)
     return speeds
 
@@ -100,9 +109,9 @@ def print_summary(estimator, start=0.0, moved=None):
     if not entries:
         print('No speeds measured (no moving vehicle lived long enough).')
         return
-    print('Speed per moving vehicle (median over the whole pass, last = shortly before leaving the image):')
+    print('Speed per moving vehicle (pass = fit over the whole pass, best at constant speed; last = shortly before leaving the image):')
     for identity, entry in sorted(entries.items()):
-        print(f"  #{identity}: median {entry['median']:5.1f} km/h, last {entry['last']:5.1f} km/h at {entry['last_time'] - start:5.2f} s "
+        print(f"  #{identity}: pass {entry['pass_kmh']:5.1f} km/h, last {entry['last']:5.1f} km/h at {entry['last_time'] - start:5.2f} s "
               f"(max {entry['max']:5.1f} km/h, {entry['distance']:4.1f} m away)")
 
 def prepared_preview(args):
@@ -289,7 +298,7 @@ def run_live(args):
             result, offset = detect(frame, zone)
             speeds = ground_speeds(result, offset, frame, t, calib, stabilizer, estimator) if calib is not None else {}
             moving = moving_tracks(result, offset, frame, t, gate)
-            moved.update(k for k, v in moving.items() if v)
+            moved.update(estimator.canonical(k) for k, v in moving.items() if v)
             out = render(frame, result, offset, visible_speeds(speeds, moving), None if args.show_standing else moving)
             now = time.monotonic()
             if last is not None:
@@ -340,6 +349,13 @@ def check_aspect(calib, frame):
         if abs(expected - frame.shape[0]) > 4:
             print(f'Warning: calibration was made on another aspect ratio ({frame.shape[1]}x{expected:.0f} expected, got {frame.shape[1]}x{frame.shape[0]}). km/h will be wrong.', flush=True)
 
+def frame_time(cap, count, fps, previous):
+    """The file's timestamp of the current frame, falling back to frame number / fps."""
+    stamp = cap.timestamp()
+    if stamp is None or (previous is not None and stamp <= previous) or (count and stamp == 0):
+        return count / fps if previous is None else max(count / fps, previous + 1e-3)
+    return stamp
+
 def run_file(args):
     try:
         cap = VideoReader(args.source, args.decoder)
@@ -353,6 +369,7 @@ def run_file(args):
     stabilizer = Stabilizer() if args.stabilize else None
     gate = MotionGate()
     moved = set()
+    last_t = None
     try:
         detect = Detector(args)
         with tempfile.TemporaryDirectory() as tmp:
@@ -364,6 +381,8 @@ def run_file(args):
                 ok, frame = cap.read()
                 if not ok:
                     break
+                t = frame_time(cap, count, fps, last_t)
+                last_t = t
                 frame = resize(frame, args.width)
                 zone = zone_rect(frame, args)
                 result, offset = detect(frame, zone)
@@ -371,9 +390,9 @@ def run_file(args):
                 if calib is not None:
                     if calib.image_width != frame.shape[1]:
                         calib = calib.scaled_to(frame.shape[1])
-                    speeds = ground_speeds(result, offset, frame, count / fps, calib, stabilizer, estimator)
-                moving = moving_tracks(result, offset, frame, count / fps, gate)
-                moved.update(k for k, v in moving.items() if v)
+                    speeds = ground_speeds(result, offset, frame, t, calib, stabilizer, estimator)
+                moving = moving_tracks(result, offset, frame, t, gate)
+                moved.update(estimator.canonical(k) for k, v in moving.items() if v)
                 out = render(frame, result, offset, visible_speeds(speeds, moving), None if args.show_standing else moving)
                 if not args.clean:
                     draw_title(out)

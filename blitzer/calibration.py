@@ -103,6 +103,18 @@ class Calibration:
         pts = self.undistort(pts, self.lens_k, self.image_width, self.meta.get('image_height'))
         return cv2.perspectiveTransform(pts.reshape(-1, 1, 2), self.matrix).reshape(-1, 2)
 
+    def lens_reliable(self, points, radius=0.9):
+        """False if a point lies so far out that the one-parameter lens model is unreliable there.
+
+        radius is relative to half the image width (1.0 = left/right edge).
+        """
+        if not self.lens_k:
+            return True
+        pts = np.asarray(points, np.float64).reshape(-1, 2) * self.scale
+        centre = np.array([self.image_width / 2, self.meta['image_height'] / 2])
+        r = np.hypot(*(pts - centre).T) / (self.image_width / 2)
+        return bool((r <= radius).all())
+
     def save(self, path):
         path = Path(path)
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -2,23 +2,22 @@
   "image_width": 1920,
   "image_to_world": [
     [
-      -0.007865232534701156,
-      -0.014677920104994815,
-      11.888815010255236
+      -0.010614181256402065,
+      -0.013639222914476648,
+      12.959490746816664
     ],
     [
-      0.0004562759022054079,
-      0.01093744290779792,
-      -11.968267588763197
+      -0.0011550621055246896,
+      0.01867106719943073,
+      -15.842671007944219
     ],
     [
-      -1.2020880259836216e-05,
-      -0.0032016631462851524,
+      -0.0002960591103581855,
+      -0.003033651757300473,
       1.0
     ]
   ],
-  "source": "ForeSpeed kasa: Rechteck 256x144 in (Paper Fig. 2a) zwischen den Fugen; lens_k so gewaehlt, dass der Pickup ueberall gleich lang ist",
-  "lens_k": -0.52,
+  "source": "ForeSpeed kasa: Rechteck 256x144 in zwischen den Fugen",
   "image_height": 1080,
   "method": "points",
   "image_points": [
