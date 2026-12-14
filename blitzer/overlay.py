@@ -205,7 +205,7 @@ def road_axis(points, min_length=3.0):
     Main direction by PCA; None until the trail is at least `min_length` long.
     """
     points = np.asarray(points, np.float64).reshape(-1, 2)
-    if len(points) < 10:
+    if len(points) < 5:
         return None
     origin = points.mean(0)
     _, _, vt = np.linalg.svd(points - origin, full_matrices=False)

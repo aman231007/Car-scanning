@@ -94,9 +94,13 @@ def ground_speeds(result, offset, frame, t, calib, stabilizer, estimator, margin
     estimator.prune(t)
     return speeds
 
-def road_samples(notes, moving):
-    """Ground points (m) of moving, measured vehicles: they trace the driving line."""
-    return [note['world'] for note in notes if note.get('world') is not None and moving.get(note['id'])]
+def road_samples(notes, estimator):
+    """(vehicle, ground point in m) of every measured vehicle; the moving ones trace the driving line."""
+    return [(estimator.canonical(note['id']), note['world']) for note in notes if note.get('world') is not None]
+
+def driving_points(samples, moved):
+    """Ground points of vehicles that moved at some time (parked cars would pull the line sideways)."""
+    return [point for key, point in samples if key in moved]
 
 def add_road_grid(video, folder, calib, road, shakes, fps):
     """Second pass: lay the road grid under the drawn overlay of every frame."""
@@ -341,10 +345,10 @@ def run_live(args):
             out = render(frame, result, offset, visible_speeds(speeds, moving), None if args.show_standing else moving)
             if debug is not None and calib is not None:
                 draw_points(out, debug, trails, t, estimator, None if args.show_standing else moving, window=args.speed_window)
-                road_points.extend(road_samples(debug, moving))
+                road_points.extend(road_samples(debug, estimator))
                 debug.clear()
                 del road_points[:-3000]
-                grid_under(out, (out != frame).any(2), calib, road_axis(road_points), stabilizer.last if stabilizer else None)
+                grid_under(out, (out != frame).any(2), calib, road_axis(driving_points(road_points, moved)), stabilizer.last if stabilizer else None)
             now = time.monotonic()
             if last is not None:
                 # exponential averages keep the display calm
@@ -446,7 +450,7 @@ def run_file(args):
                 out = render(frame, result, offset, visible_speeds(speeds, moving), None if args.show_standing else moving)
                 if debug is not None and calib is not None:
                     draw_points(out, debug, trails, t, estimator, None if args.show_standing else moving, window=args.speed_window)
-                    road_points.extend(road_samples(debug, moving))
+                    road_points.extend(road_samples(debug, estimator))
                     debug.clear()
                 if not args.clean:
                     draw_title(out)
@@ -474,7 +478,7 @@ def run_file(args):
                 writer.close()
                 if debug is not None and calib is not None:
                     masks.close()
-                    silent = add_road_grid(silent, Path(tmp), calib, road_axis(road_points), shakes, fps)
+                    silent = add_road_grid(silent, Path(tmp), calib, road_axis(driving_points(road_points, moved)), shakes, fps)
                 import imageio_ffmpeg
                 args.output.parent.mkdir(parents=True, exist_ok=True)
                 subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-v', 'error', '-n', '-i', str(silent), '-i', args.source, '-map', '0:v:0', '-map', '1:a:0?', '-c:v', 'copy', '-c:a', 'aac', '-t', str(count / fps), '-movflags', '+faststart', str(args.output)], check=True)
