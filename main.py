@@ -167,8 +167,13 @@ def track_boxes(result, offset):
         return {}
     return dict(zip(result.boxes.id.int().cpu().tolist(), frame_boxes(result, offset)))
 
-def remember_snapshots(snapshots, result, offset, t, speeds, estimator):
-    """Per vehicle the frame where its measured box was largest: the "Blitzerfoto"."""
+def remember_snapshots(snapshots, result, offset, t, speeds, estimator, timelines=None):
+    """Per vehicle the frame where its measured box was largest: the "Blitzerfoto".
+
+    With `timelines`, every detected frame's shown km/h and box is kept too, so
+    the API can pick the best photo while the car is above the speed limit and
+    the frontend can mark when it is too fast.
+    """
     for identity, box in track_boxes(result, offset).items():
         if not speeds.get(identity):
             continue
@@ -176,9 +181,15 @@ def remember_snapshots(snapshots, result, offset, t, speeds, estimator):
         area = float((box[2] - box[0]) * (box[3] - box[1]))
         if key not in snapshots or area > snapshots[key]['area']:
             snapshots[key] = dict(area=area, t=t, label=identity, box=[round(float(v), 1) for v in box])
+        if timelines is not None:
+            timelines.setdefault(key, []).append((t, float(speeds[identity]), [round(float(v), 1) for v in box]))
 
-def write_report(path, estimator, moved, snapshots, start, frame_size, fps, frames):
-    """JSON with one entry per moving, measured vehicle (used by api/server.py)."""
+def write_report(path, estimator, moved, snapshots, start, frame_size, fps, frames, timelines=None):
+    """JSON with one entry per moving, measured vehicle (used by api/server.py).
+
+    `samples` per car: [t_s, shown km/h, x1, y1, x2, y2] for every detected frame.
+    """
+    timelines = timelines or {}
     cars = []
     for key, entry in sorted(estimator.summary.items()):
         if key not in moved or key not in snapshots or not entry['pass_kmh']:
@@ -186,7 +197,8 @@ def write_report(path, estimator, moved, snapshots, start, frame_size, fps, fram
         shot = snapshots[key]
         cars.append(dict(id=shot['label'], kmh=round(entry['pass_kmh'], 1), kmh_last=round(entry['last'], 1),
                          kmh_max=round(entry['max'], 1), t_s=round(shot['t'] - start, 3), box=shot['box'],
-                         first_s=round(entry['first'] - start, 3), last_s=round(entry['last_time'] - start, 3)))
+                         first_s=round(entry['first'] - start, 3), last_s=round(entry['last_time'] - start, 3),
+                         samples=[[round(t - start, 3), round(kmh, 1), *box] for t, kmh, box in timelines.get(key, [])]))
     data = dict(width=frame_size[1], height=frame_size[0], fps=fps, frames=frames, cars=cars)
     Path(path).write_text(json.dumps(data, indent=2), encoding='utf-8')
 
@@ -528,6 +540,7 @@ def run_file(args):
     trails = {}
     road_points = []
     snapshots = {}
+    timelines = {}
     first_t = None
     frame_size = None
     try:
@@ -556,7 +569,7 @@ def run_file(args):
                 moved.update(estimator.canonical(k) for k, v in moving.items() if v)
                 out = render(frame, result, offset, visible_speeds(speeds, moving), None if args.show_standing else moving)
                 if args.report:
-                    remember_snapshots(snapshots, result, offset, t, visible_speeds(speeds, moving), estimator)
+                    remember_snapshots(snapshots, result, offset, t, visible_speeds(speeds, moving), estimator, timelines)
                 if debug is not None and calib is not None:
                     draw_points(out, debug, trails, t, estimator, None if args.show_standing else moving, window=args.speed_window)
                     road_points.extend(road_samples(debug, estimator))
@@ -627,7 +640,7 @@ def run_file(args):
             if calib is not None:
                 print_summary(estimator, moved=moved)
             if args.report:
-                write_report(args.report, estimator, moved, snapshots, first_t or 0.0, frame_size, fps, count)
+                write_report(args.report, estimator, moved, snapshots, first_t or 0.0, frame_size, fps, count, timelines)
     finally:
         cap.release()
         if writer is not None:
