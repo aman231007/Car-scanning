@@ -41,6 +41,8 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
+from blitzer.violations import blitz_sample, over_stretch
+
 ROOT = Path(__file__).resolve().parent.parent
 DATA = Path(os.environ.get('BLITZER_DATA', ROOT / 'api_data')).resolve()
 JOBS = DATA / 'jobs'
@@ -222,7 +224,7 @@ def _run(job_id):
         _update(job_id, step=STEPS[2], progress=90, eta_s=5)
         data = json.loads(report.read_text(encoding='utf-8'))
         _update(job_id, step=STEPS[3], progress=94, eta_s=3)
-        cars = _snapshots(folder, output, data)
+        cars = _snapshots(folder, output, data, video, params['limit'])
         message = None if cars else 'Kein fahrendes Auto gefunden'
         _update(job_id, status='done', progress=100, step='Fertig', eta_s=0, finished_at=_now(), cars=cars,
                 message=message, duration_s=round(data['frames'] / data['fps'], 2) if data.get('fps') else None,
@@ -250,23 +252,69 @@ def _frame_at(video, seconds):
     return cv2.imdecode(np.frombuffer(done.stdout, np.uint8), cv2.IMREAD_COLOR)
 
 
-def _snapshots(folder, video, data):
-    """Blitzerfoto per car (crop of the result video, with its km/h tag) and a thumbnail for the history."""
+def _crop(frame, box, scale, top_room):
+    x1, y1, x2, y2 = (v * scale for v in box)
+    pad_x, pad_y = (x2 - x1) * 0.25, (y2 - y1) * 0.25
+    h, w = frame.shape[:2]
+    return frame[int(max(0, y1 - pad_y - top_room)):int(min(h, y2 + pad_y)), int(max(0, x1 - pad_x)):int(min(w, x2 + pad_x))]
+
+
+def _blitz_photo(crop, kmh, limit, seconds):
+    """Full-resolution crop with a red info bar below, like a speed camera photo."""
+    width = max(crop.shape[1], 480)
+    if crop.shape[1] < width:
+        crop = cv2.resize(crop, (width, round(crop.shape[0] * width / crop.shape[1])), interpolation=cv2.INTER_CUBIC)
+    if crop.shape[1] > 1600:
+        crop = cv2.resize(crop, (1600, round(crop.shape[0] * 1600 / crop.shape[1])), interpolation=cv2.INTER_AREA)
+    width = crop.shape[1]
+    bar_h = max(44, width // 14)
+    bar = np.full((bar_h, width, 3), (32, 32, 200), np.uint8)
+    scale = bar_h / 52
+    minutes, rest = divmod(max(seconds, 0.0), 60)
+    text = f'{kmh:.0f} km/h   Limit {limit:g}   {int(minutes)}:{rest:04.1f}'
+    cv2.putText(bar, text, (round(14 * scale), round(bar_h * 0.68)), cv2.FONT_HERSHEY_SIMPLEX, 0.9 * scale,
+                (255, 255, 255), max(1, round(2 * scale)), cv2.LINE_AA)
+    return np.vstack([crop, bar])
+
+
+def _snapshots(folder, video, data, source=None, limit=None):
+    """Blitzerfoto per car and a thumbnail for the history.
+
+    Too fast cars (pass km/h above `limit`) get their photo from the original
+    upload at full resolution, in the frame where their box is largest while
+    they are above the limit, so the licence plate is readable; the stretch
+    above the limit is stored for the red frame in the frontend. Other cars get
+    a crop of the result video as before.
+    """
     shots = folder / 'snapshots'
     shots.mkdir(exist_ok=True)
     cars = []
     for number, car in enumerate(sorted(data['cars'], key=lambda c: c['t_s']), 1):
-        frame = _frame_at(video, car['t_s'])
+        samples = car.pop('samples', None) or []
+        stretch = over_stretch(samples, car['kmh'], limit) if limit is not None else None
         name = None
+        if stretch is not None:
+            moment = blitz_sample(samples, stretch)
+            car.update(over_from_s=stretch[0], over_to_s=stretch[1], blitz_s=moment[0])
+            frame = _frame_at(source, moment[0]) if source is not None else None
+            scale = frame.shape[1] / data['width'] if frame is not None else 1.0
+            if frame is None or abs(frame.shape[0] / scale - data['height']) > 2:
+                frame, scale = _frame_at(video, moment[0]), 1.0  # orientation differs: use the result video
+            if frame is not None:
+                crop = _crop(frame, moment[2:6], scale, 0)
+                if crop.size:
+                    name = f'blitz_{number}.jpg'
+                    cv2.imwrite(str(shots / name), _blitz_photo(crop, car['kmh'], limit, moment[0]),
+                                [cv2.IMWRITE_JPEG_QUALITY, 92])
+        frame = _frame_at(video, car['t_s'])
         if frame is not None:
-            x1, y1, x2, y2 = car['box']
-            pad_x, pad_y = (x2 - x1) * 0.25, (y2 - y1) * 0.25
             h, w = frame.shape[:2]
-            # extra room on top for the km/h tag drawn above the car
-            crop = frame[int(max(0, y1 - pad_y - 50)):int(min(h, y2 + pad_y)), int(max(0, x1 - pad_x)):int(min(w, x2 + pad_x))]
-            if crop.size:
-                name = f'car_{number}.jpg'
-                cv2.imwrite(str(shots / name), crop, [cv2.IMWRITE_JPEG_QUALITY, 88])
+            if name is None:
+                # extra room on top for the km/h tag drawn above the car
+                crop = _crop(frame, car['box'], 1.0, 50)
+                if crop.size:
+                    name = f'car_{number}.jpg'
+                    cv2.imwrite(str(shots / name), crop, [cv2.IMWRITE_JPEG_QUALITY, 88])
             if number == 1 or car['kmh'] == max(c['kmh'] for c in data['cars']):
                 thumb = cv2.resize(frame, (480, round(h * 480 / w)))
                 cv2.imwrite(str(folder / 'thumb.jpg'), thumb, [cv2.IMWRITE_JPEG_QUALITY, 80])
@@ -411,7 +459,8 @@ def job_result(job_id: str, request: Request):
     limit = job['params']['limit']
     cars = [dict(id=c['id'], kmh=c['kmh'], t_s=c['t_s'], snapshot_url=_file_url(request, job_id, c.get('snapshot')),
                  over_limit=c['kmh'] > limit, kmh_last=c.get('kmh_last'), kmh_max=c.get('kmh_max'),
-                 first_s=c.get('first_s'), last_s=c.get('last_s'))
+                 first_s=c.get('first_s'), last_s=c.get('last_s'),
+                 over_from_s=c.get('over_from_s'), over_to_s=c.get('over_to_s'), blitz_s=c.get('blitz_s'))
             for c in job['cars']]
     speeds = [c['kmh'] for c in cars]
     return dict(id=job_id, video_url=_file_url(request, job_id, 'result.mp4'), cars=cars, limit=limit,

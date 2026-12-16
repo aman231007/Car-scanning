@@ -4,7 +4,12 @@ import { DEFAULT_API_URL } from "./config";
 
 export const MAX_VIDEO_BYTES = 500 * 1024 * 1024;
 
-export const STEPS = ["Hochladen", "Autos erkennen", "Geschwindigkeit messen", "Video rendern"] as const;
+export const STEPS = [
+  "Hochladen",
+  "Autos erkennen",
+  "Geschwindigkeit messen",
+  "Video rendern",
+] as const;
 
 const jobSchema = z.object({
   status: z.enum(["queued", "running", "done", "error"]),
@@ -25,6 +30,9 @@ const resultSchema = z.object({
         kmh: z.number(),
         t_s: z.number(),
         snapshot_url: z.string().nullish(),
+        over_from_s: z.number().nullish(),
+        over_to_s: z.number().nullish(),
+        blitz_s: z.number().nullish(),
       }),
     )
     .default([]),
@@ -37,7 +45,17 @@ export type JobState = {
   etaSeconds: number | null;
   errorText: string | null;
 };
-export type Car = { id: string; kmh: number; tSeconds: number; snapshotUrl: string | null };
+export type Car = {
+  id: string;
+  kmh: number;
+  tSeconds: number;
+  snapshotUrl: string | null;
+  /** Stretch of the video (s) while the car is above the limit; null if it keeps the limit. */
+  overFromS: number | null;
+  overToS: number | null;
+  /** Moment of the Blitzerfoto (s); null if the car was not flashed. */
+  blitzS: number | null;
+};
 export type JobResult = { videoUrl: string; cars: Car[] };
 
 export class BlitzerError extends Error {}
@@ -64,7 +82,8 @@ function absoluteUrl(url: string, base: string): string {
   }
 }
 
-const NO_CAR = /no (moving |driving )?(car|vehicle)|kein(e|en)? .*(auto|fahrzeug)|no speeds measured/i;
+const NO_CAR =
+  /no (moving |driving )?(car|vehicle)|kein(e|en)? .*(auto|fahrzeug)|no speeds measured/i;
 
 /** Turns whatever the API said into a sentence a visitor understands. */
 export function friendlyMessage(raw: string | null | undefined, status?: number): string {
@@ -82,7 +101,8 @@ export function friendlyMessage(raw: string | null | undefined, status?: number)
   return "Die Auswertung hat nicht geklappt. Bitte versuche es noch einmal.";
 }
 
-const UNREACHABLE = "Die Blitzer-API ist gerade nicht erreichbar. Bitte versuche es gleich noch einmal.";
+const UNREACHABLE =
+  "Die Blitzer-API ist gerade nicht erreichbar. Bitte versuche es gleich noch einmal.";
 
 export function errorText(error: unknown): string {
   return error instanceof BlitzerError ? error.message : UNREACHABLE;
@@ -120,13 +140,18 @@ export async function getJob(id: string): Promise<JobState> {
     progress: Math.min(100, Math.max(0, job.progress)),
     step: job.step ?? null,
     etaSeconds: job.eta_s ?? null,
-    errorText: job.status === "error" ? friendlyMessage(job.error ?? job.message ?? job.detail ?? job.step) : null,
+    errorText:
+      job.status === "error"
+        ? friendlyMessage(job.error ?? job.message ?? job.detail ?? job.step)
+        : null,
   };
 }
 
 export async function getResult(id: string): Promise<JobResult> {
   const base = requireBase();
-  const parsed = resultSchema.safeParse(await getJson(`/api/jobs/${encodeURIComponent(id)}/result`));
+  const parsed = resultSchema.safeParse(
+    await getJson(`/api/jobs/${encodeURIComponent(id)}/result`),
+  );
   if (!parsed.success) throw new BlitzerError(friendlyMessage(null));
   return {
     videoUrl: absoluteUrl(parsed.data.video_url, base),
@@ -135,6 +160,9 @@ export async function getResult(id: string): Promise<JobResult> {
       kmh: car.kmh,
       tSeconds: car.t_s,
       snapshotUrl: car.snapshot_url ? absoluteUrl(car.snapshot_url, base) : null,
+      overFromS: car.over_from_s ?? null,
+      overToS: car.over_to_s ?? null,
+      blitzS: car.blitz_s ?? null,
     })),
   };
 }
@@ -183,7 +211,8 @@ export function createJob(job: NewJob, onProgress: (percent: number) => void): P
         reject(new BlitzerError(friendlyMessage(detailFrom(body), request.status)));
         return;
       }
-      const id = body !== null && typeof body === "object" ? (body as Record<string, unknown>)["id"] : null;
+      const id =
+        body !== null && typeof body === "object" ? (body as Record<string, unknown>)["id"] : null;
       if (typeof id === "string" || typeof id === "number") resolve(String(id));
       else reject(new BlitzerError(friendlyMessage(null)));
     };

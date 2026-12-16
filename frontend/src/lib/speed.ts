@@ -28,6 +28,38 @@ export function summarize<T extends MeasuredCar>(cars: T[], limit: number) {
   };
 }
 
+export type TimedCar = { overFromS: number | null; overToS: number | null; blitzS: number | null };
+
+/** Slack around the stretch above the limit, since only every 2nd frame is measured. */
+export const OVER_TOLERANCE_S = 0.15;
+/** A bigger jump in playback time is a seek, which never fires the flash. */
+export const MAX_PLAYBACK_STEP_S = 0.6;
+
+/** True while any car in the video is above the limit at time t (s). */
+export function isOverAt(cars: TimedCar[], t: number): boolean {
+  return cars.some(
+    (car) =>
+      car.overFromS !== null &&
+      car.overToS !== null &&
+      t >= car.overFromS - OVER_TOLERANCE_S &&
+      t <= car.overToS + OVER_TOLERANCE_S,
+  );
+}
+
+/** Cars whose Blitzerfoto moment was passed while playing from prevT to t. */
+export function blitzesCrossed<T extends TimedCar>(cars: T[], prevT: number, t: number): T[] {
+  const step = t - prevT;
+  if (step <= 0 || step >= MAX_PLAYBACK_STEP_S) return [];
+  return cars.filter((car) => car.blitzS !== null && car.blitzS > prevT && car.blitzS <= t);
+}
+
+/** Cars that got a Blitzerfoto, in video order. */
+export function flashedCars<T extends TimedCar>(cars: T[]): T[] {
+  return cars
+    .filter((car) => car.blitzS !== null)
+    .sort((a, b) => (a.blitzS ?? 0) - (b.blitzS ?? 0));
+}
+
 export function formatKmh(kmh: number): string {
   return String(Math.round(kmh));
 }
@@ -39,7 +71,8 @@ export function formatVideoTime(seconds: number): string {
 }
 
 export function formatEta(seconds: number | null): string {
-  if (seconds === null || !Number.isFinite(seconds) || seconds < 0) return "Restzeit wird berechnet …";
+  if (seconds === null || !Number.isFinite(seconds) || seconds < 0)
+    return "Restzeit wird berechnet …";
   const total = Math.round(seconds);
   if (total < 5) return "Gleich fertig";
   if (total < 60) return `Noch ca. ${total} s`;

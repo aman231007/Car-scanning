@@ -4,13 +4,14 @@ import { useServerFn } from "@tanstack/react-start";
 import { useEffect, useRef, type ReactNode } from "react";
 import { Camera, Car as CarIcon, Download, Gauge, Loader2, Play, TrendingUp, Zap } from "lucide-react";
 
+import { BlitzVideo } from "@/components/BlitzVideo";
 import { ApiMissingNotice, ErrorNotice } from "@/components/Notice";
 import { SpeedBadge } from "@/components/SpeedBadge";
 import { Button } from "@/components/ui/button";
 import { errorText, getApiBase, getResult } from "@/lib/blitzer-api";
 import { recordAnalysis } from "@/lib/history.functions";
 import { DEFAULT_LIMIT_KMH, parseJobSearch } from "@/lib/job-search";
-import { formatKmh, formatVideoTime, summarize } from "@/lib/speed";
+import { flashedCars, formatKmh, formatVideoTime, summarize } from "@/lib/speed";
 
 export const Route = createFileRoute("/ergebnis/$id")({
   validateSearch: parseJobSearch,
@@ -111,6 +112,7 @@ function ResultPage() {
 
   const { cars, videoUrl } = result.data;
   const stats = summarize(cars, limit);
+  const flashed = flashedCars(cars);
 
   function jumpTo(seconds: number) {
     const player = video.current;
@@ -138,17 +140,41 @@ function ResultPage() {
         </Button>
       </div>
 
-      <div className="animate-rise overflow-hidden rounded-3xl border border-border bg-card">
-        <video
-          ref={video}
-          src={videoUrl}
-          controls
-          playsInline
-          preload="metadata"
-          aria-label="Ergebnisvideo"
-          className="aspect-video w-full bg-background"
-        />
-      </div>
+      <BlitzVideo ref={video} src={videoUrl} cars={cars} />
+
+      {flashed.length > 0 ? (
+        <section className="animate-rise space-y-4">
+          <h2 className="text-lg font-semibold">Geblitzt</h2>
+          <div className="grid gap-4 sm:grid-cols-2">
+            {flashed.map((car) => (
+              <figure key={car.id} className="overflow-hidden rounded-2xl border border-red-600/50 bg-card">
+                {car.snapshotUrl ? (
+                  <a href={car.snapshotUrl} target="_blank" rel="noreferrer" className="block bg-black">
+                    <img
+                      src={car.snapshotUrl}
+                      alt={`Blitzerfoto mit Kennzeichen von Auto #${car.id}`}
+                      loading="lazy"
+                      className="mx-auto max-h-[28rem] w-full object-contain"
+                    />
+                  </a>
+                ) : null}
+                <figcaption className="flex flex-wrap items-center justify-between gap-3 px-4 py-3">
+                  <span className="font-semibold tabular-nums">Auto #{car.id}</span>
+                  <SpeedBadge kmh={car.kmh} limit={limit} />
+                  <button
+                    type="button"
+                    onClick={() => jumpTo(Math.max(0, (car.overFromS ?? car.blitzS ?? 0) - 1))}
+                    aria-label={`Im Video zur Überschreitung von Auto #${car.id} springen`}
+                    className="inline-flex cursor-pointer items-center gap-1.5 rounded-full bg-secondary px-3 py-1.5 text-sm font-medium tabular-nums transition-colors hover:bg-primary hover:text-primary-foreground"
+                  >
+                    <Play className="size-3.5" aria-hidden="true" /> {formatVideoTime(car.blitzS ?? 0)}
+                  </button>
+                </figcaption>
+              </figure>
+            ))}
+          </div>
+        </section>
+      ) : null}
 
       {cars.length === 0 ? (
         <ErrorNotice title="Kein fahrendes Auto gefunden">

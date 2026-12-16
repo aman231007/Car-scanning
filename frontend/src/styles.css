@@ -165,6 +165,68 @@
   }
 }
 
+@keyframes blitz-flash {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+/* Screenshot effect: the photo appears big over the video and flies into the bottom-right corner. */
+@keyframes blitz-shot {
+  0% {
+    opacity: 0;
+    transform: translate(calc(-50cqw + 50% + 1rem), calc(-50cqh + 50% + 1rem)) scale(2.4);
+  }
+  12% {
+    opacity: 1;
+    transform: translate(calc(-50cqw + 50% + 1rem), calc(-50cqh + 50% + 1rem)) scale(2.4);
+  }
+  40%,
+  88% {
+    opacity: 1;
+    transform: translate(0, 0) scale(1);
+  }
+  100% {
+    opacity: 0;
+    transform: translate(0, 0) scale(1);
+  }
+}
+
+@keyframes blitz-thumb {
+  0%,
+  88% {
+    opacity: 1;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+@keyframes over-glow {
+  0%,
+  100% {
+    box-shadow: 0 0 0 4px rgb(220 38 38), 0 0 28px 4px rgb(220 38 38 / 0.55);
+  }
+  50% {
+    box-shadow: 0 0 0 4px rgb(220 38 38), 0 0 44px 10px rgb(220 38 38 / 0.75);
+  }
+}
+
+@utility animate-blitz-flash {
+  animation: blitz-flash 0.35s ease-out both;
+}
+
+@utility animate-blitz-shot {
+  animation: blitz-shot 5s cubic-bezier(0.2, 0.8, 0.2, 1) both;
+}
+
+@utility animate-over-glow {
+  animation: over-glow 0.9s ease-in-out infinite;
+}
+
 @utility animate-rise {
   animation: rise-in 0.45s ease-out both;
 }
@@ -180,7 +242,16 @@
 @media (prefers-reduced-motion: reduce) {
   .animate-rise,
   .animate-flash,
-  .animate-sheen {
+  .animate-sheen,
+  .animate-over-glow {
     animation: none;
+  }
+
+  .animate-blitz-flash {
+    display: none;
+  }
+
+  .animate-blitz-shot {
+    animation: blitz-thumb 5s linear both;
   }
 }
