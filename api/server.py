@@ -294,7 +294,7 @@ def _snapshots(folder, video, data, source=None, limit=None):
         stretch = over_stretch(samples, car['kmh'], limit) if limit is not None else None
         name = None
         if stretch is not None:
-            moment = blitz_sample(samples, stretch)
+            moment = blitz_sample(samples, stretch, (data['width'], data['height']))
             car.update(over_from_s=stretch[0], over_to_s=stretch[1], blitz_s=moment[0])
             frame = _frame_at(source, moment[0]) if source is not None else None
             scale = frame.shape[1] / data['width'] if frame is not None else 1.0

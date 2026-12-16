@@ -24,7 +24,18 @@ def over_stretch(samples, kmh, limit):
     return above[0][0], above[-1][0]
 
 
-def blitz_sample(samples, stretch):
-    """The sample inside `stretch` with the largest box (best licence plate)."""
+def blitz_sample(samples, stretch, size=None, margin=0.01):
+    """The sample inside `stretch` with the largest box (best licence plate).
+
+    With size=(width, height), boxes touching the image border are skipped:
+    a car leaving the picture has its biggest box while its front (and plate)
+    is already cut off.
+    """
     inside = [s for s in samples if stretch[0] <= s[0] <= stretch[1]] or samples
+    if size is not None:
+        mx, my = size[0] * margin, size[1] * margin
+        whole = [s for s in inside if s[2] > mx and s[3] > my and s[4] < size[0] - mx and s[5] < size[1] - my]
+        if not whole:
+            whole = [s for s in samples if s[2] > mx and s[3] > my and s[4] < size[0] - mx and s[5] < size[1] - my]
+        inside = whole or inside
     return max(inside, key=lambda s: (s[4] - s[2]) * (s[5] - s[3]))
