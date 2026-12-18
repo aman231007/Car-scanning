@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 from blitzer.calibration import Calibration
 from blitzer.camera import LiveSource, is_camera, parse_source
-from blitzer.ground import contact_points
+from blitzer.ground import contact_points, outline_box
 from blitzer.motion import MotionGate
 from blitzer.overlay import draw_live_status, draw_points, draw_title, draw_zone, grid_under, render, road_axis
 from blitzer.speed import SpeedEstimator
@@ -71,13 +71,14 @@ def ground_speeds(result, offset, frame, t, calib, stabilizer, estimator, margin
     fed = []
     order = np.argsort(-(boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1]))
     for i in order:
-        box = boxes[i]
+        box = outline_box(boxes[i], polygons[i])
         contacts = contact_points(box, polygons[i])
         note = dict(id=ids[i], contacts=contacts, skipped=None) if debug is not None else {}
         if debug is not None:
             debug.append(note)
-        # boxes touching the image or zone border are cut off: their ground point is wrong
-        if not (box[0] > zx1 + edge and box[2] < zx2 - edge and box[3] < zy2 - edge):
+        # boxes touching the image or zone border are cut off: their box and usually one tyre are missing
+        full = box[0] > zx1 + edge and box[2] < zx2 - edge and box[3] < zy2 - edge
+        if not full and not (contacts[:, 0].min() > zx1 + edge and contacts[:, 0].max() < zx2 - edge and contacts[:, 1].max() < zy2 - edge):
             note['skipped'] = 'Bildrand'
             continue
         if calib.lens_k and not calib.lens_reliable(contacts):
@@ -90,7 +91,9 @@ def ground_speeds(result, offset, frame, t, calib, stabilizer, estimator, margin
             continue
         note['world'] = point
         fed.append(point)
-        estimator.update(ids[i], t, point, (box[2] - box[0]) / max(box[3] - box[1], 1.0))
+        # cut-off vehicles only count for the pass value, and only while both tyres are visible (blitzer/speed.py)
+        estimator.update(ids[i], t, point, (box[2] - box[0]) / max(box[3] - box[1], 1.0),
+                         tyres=float(np.hypot(*(world[1] - world[0]))), full=full)
     speeds = {identity: estimator.current(identity) for identity in ids}
     estimator.prune(t)
     return speeds
