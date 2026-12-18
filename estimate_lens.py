@@ -10,7 +10,14 @@ calibration (calibrate.py --rect/--world) of the same camera.
 
     python estimate_lens.py --source verkehr.mp4 --calib calib/strasse.json --out calib/strasse_lens.json
 
-Works best with several vehicles crossing most of the picture sideways.
+Works best with several vehicles crossing most of the picture sideways, in
+both directions: cars in the near and the far lane cover different parts of
+the picture. Several videos of the same camera can be given at once
+(--source a.mp4 b.mp4).
+
+Straight road lines (curbs, joints) would in theory show the distortion too,
+but in practice curbs have driveway dips and two edges, so the vehicles are
+the more reliable ruler.
 """
 import argparse
 from pathlib import Path
@@ -18,7 +25,7 @@ from pathlib import Path
 import numpy as np
 
 from blitzer.calibration import Calibration
-from blitzer.ground import contact_points
+from blitzer.ground import contact_points, outline_box
 from blitzer.video import VideoReader
 
 
@@ -44,6 +51,7 @@ def collect(source, model_name, width, imgsz, margin=0.015, max_frames=0):
             continue
         edge = margin * frame.shape[1]
         for identity, box, polygon in zip(result.boxes.id.int().tolist(), result.boxes.xyxy.cpu().numpy(), result.masks.xy):
+            box = outline_box(box, polygon)
             if box[0] > edge and box[2] < frame.shape[1] - edge and box[3] < frame.shape[0] - edge:
                 tracks.setdefault(identity, []).append(contact_points(box, polygon))
     reader.release()
@@ -62,7 +70,7 @@ def spread(calib, tracks):
 
 def main():
     parser = argparse.ArgumentParser(description='Estimate lens distortion from passing vehicles')
-    parser.add_argument('--source', required=True)
+    parser.add_argument('--source', required=True, nargs='+', help='One or more videos of the same camera')
     parser.add_argument('--calib', required=True, help='Point calibration of this camera (from calibrate.py --rect/--world)')
     parser.add_argument('--out', required=True, type=Path)
     parser.add_argument('--model', default='yolo11m-seg.pt', help='Needs a segmentation model (tyres come from the mask)')
@@ -73,13 +81,16 @@ def main():
     base = Calibration.load(args.calib)
     if 'image_points' not in base.meta:
         raise SystemExit('The calibration has no clicked points; make it with calibrate.py --rect or --world.')
-    tracks, shape = collect(args.source, args.model, base.image_width, args.imgsz, max_frames=args.max_frames)
+    tracks, shape = [], None
+    for source in args.source:
+        found, shape = collect(source, args.model, base.image_width, args.imgsz, max_frames=args.max_frames)
+        tracks.extend(found.values())
     height = base.meta.get('image_height') or shape[0]
     # only vehicles that moved across a good part of the picture tell something about the lens
     usable = []
-    for contacts in tracks.values():
+    for contacts in tracks:
         centres = np.array([c.mean(axis=0) for c in contacts])
-        if len(contacts) >= 5 and np.ptp(centres[:, 0]) > 0.2 * base.image_width:
+        if len(contacts) >= 3 and np.ptp(centres[:, 0]) > 0.2 * base.image_width:
             usable.append(contacts)
     if not usable:
         raise SystemExit('No vehicle crossed enough of the picture; use a video with cars passing sideways.')
@@ -92,7 +103,7 @@ def main():
     best = min(results, key=lambda r: r[0])
     print(f'{len(usable)} vehicles used. Variation of the tyre distance: '
           f'{results[0][0] * 100:.1f} % without correction, {best[0] * 100:.1f} % with lens_k {best[1]:.2f}')
-    best[2].meta['lens_k_from'] = Path(args.source).name
+    best[2].meta['lens_k_from'] = ', '.join(Path(source).name for source in args.source)
     best[2].save(args.out)
     print(f'Saved {args.out}')
 

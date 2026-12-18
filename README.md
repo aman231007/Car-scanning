@@ -184,11 +184,13 @@ Für spätere Messungen braucht es ein Video mit bekannter Geschwindigkeit: Kame
    python calibrate.py --source verkehr.mp4 --out calib/x.json --camera --focal 1540 --height 1.6 --horizon 463
    ```
 
-   Weitwinkel- und Überwachungskameras biegen gerade Linien zum Rand hin (tonnenförmige Verzerrung, Handy: keine). Den Wert dafür schätzt `estimate_lens.py` aus einem Video, in dem Autos quer durchs Bild fahren: Der Abstand zwischen Vorder- und Hinterrad muss überall gleich sein. Ohne bekannte Geschwindigkeit:
+   Weitwinkel- und Überwachungskameras biegen gerade Linien zum Rand hin (tonnenförmige Verzerrung, Handy: keine). Den Wert dafür schätzt `estimate_lens.py` aus einem Video, in dem Autos quer durchs Bild fahren: Der Abstand zwischen Vorder- und Hinterrad muss überall gleich sein. Ohne bekannte Geschwindigkeit. Am besten mit Autos in beiden Richtungen (nahe und ferne Spur decken verschiedene Bildteile ab); mehrere Videos derselben Kamera gehen auf einmal:
 
    ```powershell
-   python estimate_lens.py --source verkehr.mp4 --calib calib/strasse.json --out calib/strasse_lens.json
+   python estimate_lens.py --source richtung_a.mp4 richtung_b.mp4 --calib calib/strasse.json --out calib/strasse_lens.json
    ```
+
+   Gerade Linien auf der Straße (Bordstein, Fugen) wären in der Theorie auch ein Maßstab; im Test mit ForeSpeed waren sie aber unzuverlässig (Bordsteinabsenkungen an Einfahrten, zwei Kanten pro Bordstein) und ergaben Werte, die nicht zu den Autos passten (Kasa −0,37 statt −0,46, Lorex −0,69 statt −0,36). Die Autos sind der verlässlichere Maßstab.
 
    Oder von Hand mit `calibrate.py ... --lens-k -0.4` (typisch −0,3 bis −0,6).
 
@@ -225,6 +227,35 @@ Zweiter Umbau (Reifenpunkte, `estimate_lens.py`, Zeitstempel der Datei, Wert üb
 Im Schnitt −5 % (erster Lauf −29 %). Die „echten“ Werte sind im Paper nur ganze mph; eine Messung über den Radstand ergab bei Kasa 2 rund 46 km/h. Lorex bleibt schwächer: nur 7 fps, also 5 bis 7 Messpunkte pro Durchfahrt.
 
 Eigene iPhone-Videos mit dem Umbau (letzter Wert, das Auto beschleunigt bis zum Ende): 33,1 km/h (Tacho 33) und 52,8 km/h (Tacho 50), vorher 31,9 und 50,7. Beide rund 4 % höher, weil die Reifenpunkte etwas anders liegen als die Box-Unterkante. Die Brennweite dieser Kalibrierung war damals an den Tacho angepasst und nicht gemessen; eine ausgemessene Strecke auf der Straße würde das klären.
+
+## Dritter Umbau: kurze Durchfahrten (18.12.2026)
+
+Test mit allen 6 ForeSpeed-Durchfahrten pro Kamera. Neu dabei sind 1, 3 und 5: Dort fährt der Pickup von links nach rechts auf der näheren Spur. Mit dem alten Stand lagen diese Fahrten rund 33 % zu niedrig. Was geändert wurde:
+
+- **Reifenpunkte über die Standlinie** (`blitzer/ground.py`): Bisher galt der tiefste Punkt jeder Maskenhälfte als Reifen. Steht das Auto schräg im Bild (Weitwinkel, Straße im Bogen), liegt der Schweller in der Mitte tiefer als das Vorderrad, und der vordere Punkt rutschte zur Mitte. Jetzt wird eine Gerade unter die Maske gelegt, und die beiden Berührpunkte sind die Reifen. Das war der Hauptfehler.
+- **Box aus der Maske:** Bei 7 fps passt die Tracker-Box manchmal nur auf einen Teil des Autos, die Maske zeigt aber das ganze Auto.
+- **Halb abgeschnittene Autos zählen mit,** solange beide Reifen im Bild sind. Ihr Abstand in Metern muss dabei zum Radstand aus den vollständig sichtbaren Bildern passen (±15 %). Das verlängert kurze Durchfahrten deutlich.
+- **Wert schon ab 3 Bildern** über die ganze Durchfahrt, für Querverkehr bei niedriger Bildrate. So ein Wert gilt nur, wenn das Auto sich mindestens 2 m bewegt hat und mindestens 10 km/h fährt, damit halb verdeckte parkende Autos keinen Wert bekommen.
+- **`estimate_lens.py` nimmt mehrere Videos**, also Autos in beiden Richtungen. Neu bestimmt mit Durchfahrt 2 und 3: Kasa −0,46, Lorex −0,36.
+
+| Kamera | Fahrt | Richtung | echt | vorher | jetzt | Abweichung |
+| --- | --- | --- | --- | --- | --- | --- |
+| Kasa 15 fps | 1 | → | 46,7 | 25,5 | 45,8 | −2 % |
+| | 2 | ← | 48,3 | 45,9 | 45,7 | −5 % |
+| | 3 | → | 48,3 | 25,6 | 48,2 | 0 % |
+| | 4 | ← | 49,9 | 47,9 | 48,3 | −3 % |
+| | 5 | → | 48,3 | 32,6 | 47,4 | −2 % |
+| | 6 | ← | 48,3 | 48,7 | 48,0 | −1 % |
+| Lorex 7 fps | 1 | → | 46,7 | – | 52,3 | +12 % |
+| | 2 | ← | 48,3 | 41,6 | 48,0 | −1 % |
+| | 3 | → | 48,3 | 44,6 | 54,6 | +13 % |
+| | 4 | ← | 49,9 | 44,3 | 45,4 | −9 % |
+| | 5 | → | 48,3 | 32,7 | 44,2 | −9 % |
+| | 6 | ← | 48,3 | 44,0 | 44,9 | −7 % |
+
+Im Schnitt liegt die Abweichung jetzt bei 5 % (Betrag) statt 19 %. Bei Kasa (15 fps) sind es 2 %, bei Lorex (7 fps) 8 %. Bei Lorex ist der Pickup nur in 3 bis 5 Bildern ganz zu sehen, und ein Pixel Fehler macht dann schon mehrere km/h aus. Der DVR teilt die Durchfahrten 1, 3 und 5 außerdem auf mehrere Dateien auf. Für den Test wurden sie mit gleichmäßigen 7 fps aneinandergehängt.
+
+Eigene iPhone-Videos (frontal): 33,1 km/h (Tacho 33, unverändert) und 49,6 km/h (Tacho 50, vorher 52,1).
 
 ## Ergebnis der Testvideos (13.12.2026)
 
